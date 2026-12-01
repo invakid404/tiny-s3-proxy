@@ -19,8 +19,8 @@ hmac = "=0.13.0"
 http = "=1.5.0"
 http-body-util = "=0.1.5"
 httpdate = "=1.0.3"
-metrics = "=0.24.6"
-metrics-exporter-prometheus = "=0.18.3"
+metrics = "=0.25.1"
+metrics-exporter-prometheus = "=0.19.0"
 # Pin metrics-util to the same version metrics-exporter-prometheus 0.18.3
 # resolves to with our metrics 0.24.5 pin. metrics-util 0.20.1 (the previously
 # resolved transitive) used the old metrics::KeyHasher which is incompatible
@@ -29,7 +29,7 @@ metrics-exporter-prometheus = "=0.18.3"
 # https://github.com/metrics-rs/metrics/issues/692.
 # This is a resolver pin even though we don't use metrics-util directly —
 # don't remove as "unused".
-metrics-util = { version = "=0.20.4", default-features = false }
+metrics-util = { version = "=0.21.0", default-features = false }
 # SigV4A (AWS4-ECDSA-P256-SHA256) inbound verification. Pinned to the same
 # 0.14.0 release that aws-sigv4 1.6.2 already brings in transitively so we
 # avoid carrying two ECDSA P-256 stacks.
