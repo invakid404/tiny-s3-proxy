@@ -25,6 +25,7 @@ GET /bucket/key                          → GetObject (cached)
 HEAD /bucket/key                         → HeadObject
 PUT /bucket/key                          → PutObject → purge cache
 DELETE /bucket/key                       → DeleteObject → purge cache
+POST /bucket?delete                      → DeleteObjects → purge all requested keys
 GET /bucket?list-type=2&...              → ListObjectsV2 (passthrough)
 POST /bucket/key?uploads                 → CreateMultipartUpload
 PUT /bucket/key?partNumber=N&uploadId=U  → UploadPart
@@ -37,9 +38,12 @@ Requests are also routed through raw passthrough when they carry headers or quer
 
 - **GET/HEAD** with `Range`, `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, SSE-C headers, `x-amz-request-payer`, `x-amz-expected-bucket-owner`, or malformed/duplicate/unparseable `x-amz-checksum-mode`
 - **GET/HEAD** with `?versionId`, `?partNumber`, or response-override query parameters
-- **PUT** with `x-amz-copy-source` (CopyObject / UploadPartCopy)
 - **PUT/DELETE/multipart** with operation-modifying `x-amz-*` headers not handled by the typed path (storage class, SSE, governance bypass, MFA, etc.)
 - **GET** `?uploadId` (ListParts), **GET** `?uploads` (ListMultipartUploads), and incomplete multipart query combinations
+
+Passthrough maps the frontend bucket to the configured backend bucket. CopyObject and UploadPartCopy (`x-amz-copy-source`) are refused, including same-bucket copies, because the source names a separate resource.
+
+DeleteObjects accepts up to 1000 objects and at most 8 MiB of XML (or `MAX_REQUEST_BODY_BYTES` if lower). Before forwarding, the proxy records the affected key hashes in `.pending-delete-*` under `CACHE_DIR`. Reads bypass the cache and cannot refill these keys until the proxy receives a complete DeleteResult, a definitive client error, or evidence that the connection failed before dispatch, and purges the entries. Verbose results must account for every requested key and explicit version. The proxy syncs affected cache directories before removing the marker, then syncs the cache root. A timeout, incomplete response, or failed purge leaves this block in place across restarts. To restore caching after an unresolved batch, first confirm all outstanding deletes have settled, then restart with an empty cache directory. Removing just the markers could expose stale entries. The proxy refuses to start if a pending batch file cannot be read or decoded.
 
 GET responses for prefixes listed in `CACHEABLE_PREFIXES` are streamed to disk and to the client simultaneously. The default prefix list is empty, so GETs bypass the cache until `CACHEABLE_PREFIXES` is set. Cache hits stream directly from disk — the proxy never buffers a full object in memory for reads.
 

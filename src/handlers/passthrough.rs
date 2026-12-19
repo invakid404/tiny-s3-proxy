@@ -86,6 +86,30 @@ fn collect_connection_nominated(headers: &http::HeaderMap) -> Vec<String> {
     nominated
 }
 
+// Internal transport evidence, never inferred from an upstream HTTP code.
+#[derive(Clone, Copy)]
+pub(super) enum Delivery {
+    Response(u16),
+    NotSent,
+}
+
+fn source_bucket(headers: &http::HeaderMap) -> Option<String> {
+    let source = headers.get("x-amz-copy-source")?.to_str().ok()?;
+    let decoded = percent_encoding::percent_decode_str(source)
+        .decode_utf8()
+        .ok()?;
+    let (bucket, _) = decoded
+        .strip_prefix('/')
+        .unwrap_or(&decoded)
+        .split_once('/')?;
+    (!bucket.is_empty()
+        && bucket.len() <= 63
+        && bucket
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_')))
+    .then(|| bucket.to_owned())
+}
+
 /// Handle an unsupported S3 operation by proxying the raw HTTP request
 /// to the backend, re-signing it with the backend credentials.
 ///
@@ -108,7 +132,7 @@ pub async fn handle_passthrough<B: Backend, C: CacheStore>(
     body: Body,
     request_id: &str,
 ) -> Response<Body> {
-    handle_passthrough_with_clock(
+    let response = handle_passthrough_with_clock(
         state,
         method,
         path,
@@ -118,7 +142,57 @@ pub async fn handle_passthrough<B: Backend, C: CacheStore>(
         request_id,
         SystemTime::now,
     )
-    .await
+    .await;
+    let names = crate::s3::parse::parse_query(query.unwrap_or_default());
+    let mut query_names: Vec<_> = names.keys().collect();
+    query_names.sort_unstable();
+    let copy_source = original_headers.contains_key("x-amz-copy-source");
+    let operation = match (method, copy_source) {
+        ("PUT", true) if names.contains_key("uploadId") || names.contains_key("partNumber") => {
+            "UploadPartCopy"
+        }
+        ("PUT", true) => "CopyObject",
+        ("POST", _) if names.contains_key("delete") => "DeleteObjects",
+        _ => "Passthrough",
+    };
+    let status = response.status().as_u16();
+    if let Some(Delivery::Response(backend_status)) = response.extensions().get::<Delivery>() {
+        if *backend_status >= 400 {
+            tracing::warn!(
+                request_id,
+                method,
+                operation,
+                ?query_names,
+                copy_source,
+                backend_status = *backend_status,
+                "passthrough error response"
+            );
+        } else {
+            tracing::info!(
+                request_id,
+                method,
+                operation,
+                ?query_names,
+                copy_source,
+                backend_status = *backend_status,
+                "passthrough response"
+            );
+        }
+    } else {
+        let source_bucket = source_bucket(original_headers);
+        tracing::warn!(
+            request_id,
+            method,
+            operation,
+            ?query_names,
+            copy_source,
+            ?source_bucket,
+            status,
+            backend_status = "none",
+            "passthrough refused or failed before response"
+        );
+    }
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -137,6 +211,33 @@ where
     C: CacheStore,
     Now: Fn() -> SystemTime + Send + Sync,
 {
+    // Dispatch has already mapped the bucket. Reject paths that the URL
+    // parser could normalize into another bucket, and secondary copy targets.
+    let bucket = path.strip_prefix('/').and_then(|p| p.split('/').next());
+    if bucket != Some(state.backend_bucket.as_ref())
+        || path.contains('\\')
+        || path.split('/').any(|segment| {
+            matches!(
+                percent_encoding::percent_decode_str(segment)
+                    .decode_utf8()
+                    .as_deref(),
+                Ok("." | "..")
+            )
+        })
+        || original_headers.contains_key("x-amz-copy-source")
+    {
+        return S3Error::access_denied(request_id).to_response();
+    }
+    // Keyed and extra-slash forms must not bypass native invalidation.
+    if method == "POST"
+        && path[1..]
+            .split_once('/')
+            .is_some_and(|(_, key)| !key.is_empty())
+        && crate::s3::parse::parse_query(query.unwrap_or_default()).contains_key("delete")
+    {
+        return S3Error::invalid_request("DeleteObjects requires a bucket path", request_id)
+            .to_response();
+    }
     // 1. Build the upstream URL.
     // When backend_use_path_style is false, rewrite to virtual-hosted-style:
     //   https://bucket.endpoint/key  instead of  https://endpoint/bucket/key
@@ -165,13 +266,6 @@ where
             _ => format!("{backend_endpoint}{path}"),
         }
     };
-
-    tracing::info!(
-        request_id = %request_id,
-        method = %method,
-        path = %path,
-        "passthrough: proxying unsupported operation to backend"
-    );
 
     // 2. Determine retry strategy BEFORE reading the body so we know whether
     //    to buffer (needed for retries) or stream (avoids buffering large uploads).
@@ -231,6 +325,9 @@ where
             || connection_nominated.iter().any(|h| h == name_str)
         {
             continue;
+        }
+        if std::str::from_utf8(value.as_bytes()).is_err() {
+            return S3Error::invalid_request("Invalid header encoding", request_id).to_response();
         }
         base_headers.append(name.clone(), value.clone());
     }
@@ -333,10 +430,12 @@ where
             let signable = match SignableRequest::new(
                 signable_request.method().as_str(),
                 signable_request.uri().to_string(),
-                signable_request
-                    .headers()
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), std::str::from_utf8(v.as_bytes()).unwrap_or(""))),
+                signable_request.headers().iter().map(|(k, v)| {
+                    (
+                        k.as_str(),
+                        std::str::from_utf8(v.as_bytes()).expect("validated UTF-8"),
+                    )
+                }),
                 signable_body,
             ) {
                 Ok(s) => s,
@@ -363,9 +462,7 @@ where
                 .http_client
                 .request(reqwest_method.clone(), &upstream_url);
             for (name, value) in signable_request.headers() {
-                if let Ok(v) = value.to_str() {
-                    req_builder = req_builder.header(name.as_str(), v);
-                }
+                req_builder = req_builder.header(name, value);
             }
             // Bytes clone is O(1) (reference-counted), safe for retries.
             if !body_bytes.is_empty() {
@@ -397,6 +494,7 @@ where
                     break;
                 }
                 Err(e) => {
+                    let e = e.without_url();
                     if attempt < max_attempts {
                         let delay = base_backoff_ms
                             .saturating_mul(2u64.saturating_pow(attempt - 1))
@@ -430,8 +528,12 @@ where
                         operation: "passthrough".into(),
                     }
                 };
-                let s3err = S3Error::from_proxy_error(&proxy_err, request_id, None);
-                return s3err.to_response();
+                let mut response =
+                    S3Error::from_proxy_error(&proxy_err, request_id, None).to_response();
+                if e.is_connect() && !e.is_timeout() {
+                    response.extensions_mut().insert(Delivery::NotSent);
+                }
+                return response;
             }
         }
     } else {
@@ -495,10 +597,12 @@ where
         let signable = match SignableRequest::new(
             signable_request.method().as_str(),
             signable_request.uri().to_string(),
-            signable_request
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.as_str(), std::str::from_utf8(v.as_bytes()).unwrap_or(""))),
+            signable_request.headers().iter().map(|(k, v)| {
+                (
+                    k.as_str(),
+                    std::str::from_utf8(v.as_bytes()).expect("validated UTF-8"),
+                )
+            }),
             SignableBody::UnsignedPayload,
         ) {
             Ok(s) => s,
@@ -522,9 +626,7 @@ where
 
         let mut req_builder = state.http_client.request(reqwest_method, &upstream_url);
         for (name, value) in signable_request.headers() {
-            if let Ok(v) = value.to_str() {
-                req_builder = req_builder.header(name.as_str(), v);
-            }
+            req_builder = req_builder.header(name, value);
         }
         // Forward Content-Length from the inbound request when present and
         // parseable. SKIP_REQUEST_HEADERS strips content-length from the
@@ -551,6 +653,7 @@ where
         match req_builder.send().await {
             Ok(r) => r,
             Err(e) => {
+                let e = e.without_url();
                 tracing::error!(error = %e, "passthrough: streaming upstream request failed");
                 if has_length_limit_error(&e) {
                     let s3err = S3Error::entity_too_large(
@@ -569,8 +672,12 @@ where
                         operation: "passthrough".into(),
                     }
                 };
-                let s3err = S3Error::from_proxy_error(&proxy_err, request_id, None);
-                return s3err.to_response();
+                let mut response =
+                    S3Error::from_proxy_error(&proxy_err, request_id, None).to_response();
+                if e.is_connect() && !e.is_timeout() {
+                    response.extensions_mut().insert(Delivery::NotSent);
+                }
+                return response;
             }
         }
     };
@@ -583,7 +690,9 @@ where
     let body_stream = upstream_resp.bytes_stream();
     let axum_body = Body::from_stream(body_stream);
 
-    let mut response = Response::builder().status(status.as_u16());
+    let mut response = Response::builder()
+        .status(status.as_u16())
+        .extension(Delivery::Response(status.as_u16()));
 
     // Copy upstream response headers, stripping hop-by-hop headers that
     // pertain to the proxy-to-backend connection, not the client connection.
@@ -763,6 +872,57 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn logs_copy_refusals_and_backend_status_without_keys_or_query_values() {
+        use crate::handlers::handle_s3_request;
+        use axum::extract::State;
+        let mock = MockUpstream::new(409);
+        let state = build_passthrough_state(test_config_for_passthrough(
+            &start_mock_upstream(mock.clone()).await,
+        ));
+        for query in ["", "?partNumber=3&uploadId=opaque-upload-value"] {
+            let req = http::Request::put(format!("/test-frontend/destination-private{query}"))
+                .header(
+                    "x-amz-copy-source",
+                    "%2Fsource-bucket%2Fsource-private?versionId=private-version",
+                )
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                handle_s3_request(State(state.clone()), req).await.status(),
+                403
+            );
+        }
+        assert_eq!(mock.received_count.load(Ordering::SeqCst), 0);
+        let req =
+            http::Request::get("/test-frontend/destination-private?acl&versionId=private-version")
+                .body(Body::empty())
+                .unwrap();
+        assert_eq!(handle_s3_request(State(state), req).await.status(), 409);
+        for field in [
+            "CopyObject",
+            "UploadPartCopy",
+            "source-bucket",
+            "copy_source=true",
+            "partNumber",
+            "uploadId",
+            "acl",
+            "versionId",
+            "backend_status=409",
+        ] {
+            assert!(logs_contain(field), "missing {field}");
+        }
+        for secret in [
+            "destination-private",
+            "source-private",
+            "private-version",
+            "opaque-upload-value",
+        ] {
+            assert!(!logs_contain(secret));
+        }
+    }
+
     // ---- URL construction (path-style) ----
     #[tokio::test]
     async fn test_url_construction_path_style() {
@@ -789,30 +949,68 @@ mod tests {
         assert_eq!(reqs[0].1, "/test-backend/key?list-type=2");
     }
 
-    // ---- URL construction (virtual-hosted-style) ----
     #[tokio::test]
-    async fn test_url_construction_virtual_hosted_style() {
-        // Virtual-hosted style rewrites bucket to subdomain.
-        // DNS won't resolve bucket.127.0.0.1, so expect a connection error
-        // (ProxyError::Backend), not an internal error.
-        let mut config = test_config_for_passthrough("http://127.0.0.1:19999");
-        config.backend_use_path_style = false;
-        let state = build_passthrough_state(config);
-
-        let headers = HeaderMap::new();
-        let resp = handle_passthrough(
-            &state,
-            "GET",
-            "/mybucket/mykey",
-            None,
-            &headers,
-            Body::empty(),
-            "req-vh",
-        )
-        .await;
-
-        // Should be a backend error (502 Bad Gateway) — not 500 Internal.
-        assert_eq!(resp.status(), 502);
+    async fn dispatch_checks_bucket_and_destination() {
+        use crate::handlers::handle_s3_request;
+        use axum::extract::State;
+        for backend in ["windmill-cache", "windmill-cache-us"] {
+            for path_style in [true, false] {
+                let mock = MockUpstream::new(200);
+                let addr = start_mock_upstream(mock.clone()).await;
+                let socket: std::net::SocketAddr =
+                    addr.strip_prefix("http://").unwrap().parse().unwrap();
+                let mut config =
+                    test_config_for_passthrough(&format!("http://storage.test:{}", socket.port()));
+                config.backend_use_path_style = path_style;
+                config.frontend_bucket = "windmill-cache".into();
+                config.backend_bucket = backend.into();
+                let host = if path_style {
+                    "storage.test".into()
+                } else {
+                    format!("{backend}.storage.test")
+                };
+                let mut state = build_passthrough_state(config);
+                Arc::get_mut(&mut state).unwrap().http_client = reqwest::Client::builder()
+                    .no_proxy()
+                    .resolve(&host, socket)
+                    .build()
+                    .unwrap();
+                for req in [
+                    http::Request::get("/wrong/key?acl"),
+                    http::Request::get("/windmill%2Dcache/key?acl"),
+                    http::Request::get("//key?acl"),
+                    http::Request::get("/windmill-cache-extra/key?acl"),
+                    http::Request::put("/windmill-cache/key")
+                        .header("x-amz-copy-source", "/other/src"),
+                    http::Request::post("/windmill-cache/key?delete"),
+                    http::Request::post("/windmill-cache//?%64elete"),
+                ] {
+                    assert!(
+                        handle_s3_request(State(state.clone()), req.body(Body::empty()).unwrap())
+                            .await
+                            .status()
+                            .is_client_error()
+                    );
+                }
+                assert_eq!(mock.received_count.load(Ordering::SeqCst), 0);
+                let req = http::Request::get("/windmill-cache/key?acl")
+                    .header("host", "frontend.test")
+                    .body(Body::empty())
+                    .unwrap();
+                assert_eq!(handle_s3_request(State(state), req).await.status(), 200);
+                let seen = mock.requests.lock().await;
+                assert_eq!(seen.len(), 1);
+                assert_eq!(seen[0].2["host"], format!("{host}:{}", socket.port()));
+                assert_eq!(
+                    seen[0].1,
+                    if path_style {
+                        format!("/{backend}/key?acl")
+                    } else {
+                        "/key?acl".into()
+                    }
+                );
+            }
+        }
     }
 
     // ---- Header stripping: auth/hop-by-hop headers not forwarded to upstream ----
@@ -1515,5 +1713,146 @@ mod tests {
             reqs[0].2.get("content-length").is_none(),
             "upstream should not receive an unparseable Content-Length"
         );
+    }
+
+    #[tokio::test]
+    async fn passthrough_bucket_guard() {
+        let mock = MockUpstream::new(200);
+        let state = build_passthrough_state(test_config_for_passthrough(
+            &start_mock_upstream(mock.clone()).await,
+        ));
+        for path in [
+            "/other/key",
+            "/test-backend/../other/key",
+            "/test-backend/%2e%2E/other/key",
+        ] {
+            assert_eq!(
+                handle_passthrough(
+                    &state,
+                    "GET",
+                    path,
+                    None,
+                    &HeaderMap::new(),
+                    Body::empty(),
+                    "guard"
+                )
+                .await
+                .status(),
+                403
+            );
+        }
+        let req = http::Request::get("/test-frontend/key?acl")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            crate::handlers::handle_s3_request(axum::extract::State(state), req)
+                .await
+                .status(),
+            200
+        );
+        let seen = mock.requests.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, "/test-backend/key?acl");
+    }
+    #[tokio::test]
+    async fn delete_wire_signature() {
+        use crate::auth::{credentials::StaticInboundCredentials, sigv4::SigV4Verifier};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg =
+            test_config_for_passthrough(&format!("http://{}", listener.local_addr().unwrap()));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let credentials = serde_json::json!({
+            "version":1,
+            "credentials":[{"access_key_id":cfg.backend_access_key_id,
+                            "secret_access_key":cfg.backend_secret_access_key}]
+        });
+        std::fs::write(file.path(), credentials.to_string()).unwrap();
+        let verifier = Arc::new(SigV4Verifier::new(
+            Arc::new(StaticInboundCredentials::load_from_file(file.path()).unwrap()),
+            Duration::from_secs(60),
+        ));
+        let app = axum::Router::new().fallback(move |req: http::Request<Body>| {
+            let verifier = verifier.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                assert_eq!(parts.uri.path(), "/test-backend/");
+                if parts.uri.query() == Some("delete=") {
+                    assert_eq!(parts.headers["content-md5"], "pDq3KekH2d1MqrU+W3HRfQ==");
+                    assert!(!parts.headers.contains_key("x-amz-checksum-crc32"));
+                }
+                let bytes = axum::body::to_bytes(body, 1024).await.unwrap();
+                if let Err(e) = verifier
+                    .verify(&parts, "wire")
+                    .and_then(|v| verifier.verify_payload_hash(&v, &bytes, "wire"))
+                {
+                    return e.to_response();
+                }
+                Response::new(Body::empty())
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = build_passthrough_state(cfg.clone());
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>a&amp;b</Key></Object><Quiet>true</Quiet></Delete>"#;
+        let mut headers = http::HeaderMap::new();
+        for (k, v) in [
+            ("content-type", "application/xml"),
+            ("content-length", "157"),
+            ("connection", "keep-alive"),
+            (
+                "x-amz-content-sha256",
+                "3ca74254905ce107863dcc13b45489b03060235c4930de98e97f2410e4b3aade",
+            ),
+            ("x-amz-sdk-checksum-algorithm", "CRC32"),
+            ("x-amz-checksum-crc32", "1WJjgg=="),
+            ("x-amz-user-agent", "aws-sdk-js/3.1092.0"),
+            (
+                "user-agent",
+                "aws-sdk-js/3.1092.0 ua/2.1 os/darwin#27.4.0 lang/js md/nodejs#24.13.0 api/s3#3.1092.0 m/N,Z,b,U,E,e",
+            ),
+            (
+                "amz-sdk-invocation-id",
+                "41670737-96da-4bd6-873b-b884bcee2239",
+            ),
+            ("amz-sdk-request", "attempt=1; max=3"),
+        ] {
+            headers.insert(k, v.parse().unwrap());
+        }
+        for unsigned in [true, false] {
+            let mut config = cfg.clone();
+            config.passthrough_unsigned_payload = unsigned;
+            let state = build_passthrough_state(config);
+            let mut req = http::Request::post("/test-frontend/?delete")
+                .body(Body::from(xml))
+                .unwrap();
+            *req.headers_mut() = headers.clone();
+            assert_eq!(
+                crate::handlers::handle_s3_request(axum::extract::State(state.clone()), req)
+                    .await
+                    .status(),
+                200
+            );
+        }
+        // Control with the SDK header set, then the regression: signing
+        // first,café but dropping the second field on the wire caused 403.
+        for extra in [false, true] {
+            if extra {
+                headers.insert("x-extra", "first".parse().unwrap());
+                headers.append(
+                    "x-extra",
+                    http::HeaderValue::from_bytes("café".as_bytes()).unwrap(),
+                );
+            }
+            let resp = handle_passthrough(
+                &state,
+                "POST",
+                "/test-backend/",
+                Some("delete"),
+                &headers,
+                Body::from(xml),
+                "wire",
+            )
+            .await;
+            assert_eq!(resp.status(), 200, "extra header: {extra}");
+        }
     }
 }

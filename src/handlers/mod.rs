@@ -1,5 +1,6 @@
 pub mod aws_chunked;
 pub mod delete;
+mod delete_objects;
 pub mod get;
 pub mod head;
 pub mod list;
@@ -247,7 +248,11 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
     if let (Some(v), Some(verifier)) = (verified.as_ref(), state.inbound_sigv4.as_ref())
         && v.payload.requires_body_bytes()
     {
-        match axum::body::to_bytes(body, state.config.max_request_body_bytes as usize).await {
+        let mut limit = state.config.max_request_body_bytes as usize;
+        if matches!(parsed.operation, S3Operation::DeleteObjects { .. }) {
+            limit = limit.min(delete_objects::MAX_BODY);
+        }
+        match axum::body::to_bytes(body, limit).await {
             Ok(bytes) => {
                 if let Err(s3err) = verifier.verify_payload_hash(v, &bytes, &parsed.request_id) {
                     let response = s3err.to_response();
@@ -267,18 +272,11 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
 
     // Handle unsupported S3 operations by proxying to the backend.
     // (Non-S3 methods like PATCH/TRACE/CONNECT are already rejected above.)
-    if let S3Operation::Unsupported {
-        ref method,
-        ref path,
-    } = parsed.operation
-    {
-        tracing::warn!(
-            request_id = %parsed.request_id,
-            method = %method,
-            path = %path,
-            "unsupported operation, attempting passthrough to backend"
-        );
-
+    if matches!(parsed.operation, S3Operation::Unsupported { .. }) {
+        let names = crate::s3::parse::parse_query(parts.uri.query().unwrap_or_default());
+        tracing::warn!(request_id=%parsed.request_id,method=%parts.method,bucket=%state.frontend_bucket,
+            query_names=?names.keys().collect::<Vec<_>>(),copy_source=parts.headers.contains_key("x-amz-copy-source"),
+            "unsupported operation, attempting passthrough to backend");
         let response = route_to_passthrough(&state, &parts, body, &parsed.request_id).await;
         record_metrics(op_name, &response, start);
         return response;
@@ -327,6 +325,23 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
                         reject_unsupported_signature(&parsed.request_id)
                     }
                 }
+            }
+        }
+        S3Operation::DeleteObjects { .. } => {
+            if let Err(e) = enforce_signed_streaming_decode_route(
+                verified.as_ref(),
+                WriteBodyRoute::Typed,
+                &parsed.request_id,
+            ) {
+                e.to_response()
+            } else {
+                delete_objects::handle(
+                    state.clone(),
+                    &parts.headers,
+                    body,
+                    parsed.request_id.clone(),
+                )
+                .await
             }
         }
         S3Operation::DeleteObject { key, .. } => {
@@ -608,7 +623,7 @@ fn record_metrics(operation: &'static str, response: &Response<Body>, start: Ins
 }
 
 /// Purge a cache key with one retry, falling back to a poison marker on failure.
-/// Also cancels any in-flight singleflight for the key.
+/// Cancels in-flight singleflight and returns whether purge itself succeeded.
 pub(crate) async fn invalidate_cache_key<C: CacheStore>(
     cache: &Arc<C>,
     singleflight: &Arc<SingleFlight>,
@@ -616,7 +631,8 @@ pub(crate) async fn invalidate_cache_key<C: CacheStore>(
     operation: &str,
     object_key: &str,
     request_id: &str,
-) {
+) -> bool {
+    let mut purged = true;
     if let Err(e) = cache.purge(cache_key).await {
         tracing::warn!(
             request_id = %request_id,
@@ -626,6 +642,7 @@ pub(crate) async fn invalidate_cache_key<C: CacheStore>(
             "cache purge failed, retrying once"
         );
         if let Err(e2) = cache.purge(cache_key).await {
+            purged = false;
             tracing::error!(
                 request_id = %request_id,
                 error = %e2,
@@ -645,6 +662,7 @@ pub(crate) async fn invalidate_cache_key<C: CacheStore>(
         }
     }
     singleflight.cancel(cache_key).await;
+    purged
 }
 
 #[cfg(test)]

@@ -13,6 +13,9 @@ pub enum S3Operation {
         bucket: String,
         key: String,
     },
+    DeleteObjects {
+        bucket: String,
+    },
     DeleteObject {
         bucket: String,
         key: String,
@@ -101,6 +104,7 @@ impl S3Operation {
             Self::GetObject { .. } => "GetObject",
             Self::HeadObject { .. } => "HeadObject",
             Self::PutObject { .. } => "PutObject",
+            Self::DeleteObjects { .. } => "DeleteObjects",
             Self::DeleteObject { .. } => "DeleteObject",
             Self::ListObjectsV1 { .. } => "ListObjectsV1",
             Self::ListObjectsV2 { .. } => "ListObjectsV2",
@@ -118,6 +122,7 @@ impl S3Operation {
             S3Operation::GetObject { bucket, .. }
             | S3Operation::HeadObject { bucket, .. }
             | S3Operation::PutObject { bucket, .. }
+            | S3Operation::DeleteObjects { bucket }
             | S3Operation::DeleteObject { bucket, .. }
             | S3Operation::ListObjectsV1 { bucket, .. }
             | S3Operation::ListObjectsV2 { bucket, .. }
@@ -140,7 +145,8 @@ impl S3Operation {
             | S3Operation::UploadPart { key, .. }
             | S3Operation::CompleteMultipartUpload { key, .. }
             | S3Operation::AbortMultipartUpload { key, .. } => Some(key),
-            S3Operation::ListObjectsV1 { .. }
+            S3Operation::DeleteObjects { .. }
+            | S3Operation::ListObjectsV1 { .. }
             | S3Operation::ListObjectsV2 { .. }
             | S3Operation::Unsupported { .. } => None,
         }
@@ -156,6 +162,7 @@ impl S3Operation {
         matches!(
             self,
             S3Operation::PutObject { .. }
+                | S3Operation::DeleteObjects { .. }
                 | S3Operation::DeleteObject { .. }
                 | S3Operation::CompleteMultipartUpload { .. }
         )

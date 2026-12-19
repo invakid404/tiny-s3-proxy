@@ -3393,6 +3393,7 @@ dependencies = [
  "http",
  "http-body-util",
  "httpdate",
+ "md-5",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",

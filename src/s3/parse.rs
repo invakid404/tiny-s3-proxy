@@ -49,7 +49,7 @@ const S3_SUBRESOURCE_PARAMS: &[&str] = &[
 ];
 
 /// Parse query string into key-value pairs.
-fn parse_query(query: &str) -> HashMap<String, String> {
+pub(crate) fn parse_query(query: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if query.is_empty() {
         return map;
@@ -253,6 +253,9 @@ pub fn parse_request<B>(req: &Request<B>) -> ParsedRequest {
     } else {
         // Bucket-level operations (no key)
         match method {
+            "POST" if query.contains_key("delete") => S3Operation::DeleteObjects {
+                bucket: bucket.into(),
+            },
             "GET" => {
                 // Check for bucket-level subresource queries and multipart listing.
                 // GET ?uploads is ListMultipartUploads — not a list-objects call.
