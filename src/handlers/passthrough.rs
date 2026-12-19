@@ -830,6 +830,7 @@ mod tests {
             s3_listen_addr: "0.0.0.0:8080".to_string(),
             admin_listen_addr: "0.0.0.0:9090".to_string(),
             frontend_bucket: "test-frontend".to_string(),
+            frontend_virtual_host_suffix: None,
             auth_mode: AuthMode::TrustedInternal,
             allowed_frontend_keys: vec![],
             backend_endpoint: endpoint.to_string(),
@@ -1773,6 +1774,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut cfg = test_config_for_passthrough(&format!("http://storage.test:{}", addr.port()));
         cfg.backend_use_path_style = false;
+        cfg.frontend_virtual_host_suffix = Some("proxy.test".into());
         let file = tempfile::NamedTempFile::new().unwrap();
         let credentials = serde_json::json!({"version":1,"credentials":[{
             "access_key_id":cfg.backend_access_key_id,"secret_access_key":cfg.backend_secret_access_key
@@ -1782,6 +1784,15 @@ mod tests {
             Arc::new(StaticInboundCredentials::load_from_file(file.path()).unwrap()),
             Duration::from_secs(60),
         ));
+        let inbound = verifier.clone();
+        let identity = Credentials::new(
+            cfg.backend_access_key_id.clone(),
+            cfg.backend_secret_access_key.clone(),
+            None,
+            None,
+            "test",
+        )
+        .into();
         let app = axum::Router::new().fallback(move |req: http::Request<Body>| {
             let verifier = verifier.clone();
             async move {
@@ -1807,12 +1818,15 @@ mod tests {
                     assert_eq!(parts.headers["x-amz-copy-source-range"], "bytes=0-9");
                     Response::new(Body::from("<CopyPartResult/>"))
                 } else {
-                    Response::new(Body::from("<CopyObjectResult/>"))
+                    Response::new(Body::from(
+                        "<CopyObjectResult><ETag>ok</ETag></CopyObjectResult>",
+                    ))
                 }
             }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut state = build_passthrough_state(cfg);
+        Arc::get_mut(&mut state).unwrap().inbound_sigv4 = Some(inbound);
         Arc::get_mut(&mut state).unwrap().http_client = reqwest::Client::builder()
             .no_proxy()
             .resolve("test-backend.storage.test", addr)
@@ -1831,10 +1845,36 @@ mod tests {
                 "x-amz-copy-source",
                 "test-frontend/private-source%3F%2B?versionId=v%2F1",
             );
+            let mut req = req.body(Body::empty()).unwrap();
+            let uri = format!("http://test-frontend.proxy.test{}", req.uri());
+            *req.uri_mut() = uri.parse().unwrap();
+            let mut settings = SigningSettings::default();
+            settings.percent_encoding_mode = aws_sigv4::http_request::PercentEncodingMode::Single;
+            settings.payload_checksum_kind =
+                aws_sigv4::http_request::PayloadChecksumKind::XAmzSha256;
+            let params = SigningParams::builder()
+                .identity(&identity)
+                .region("us-east-1")
+                .name("s3")
+                .time(SystemTime::now())
+                .settings(settings)
+                .build()
+                .unwrap()
+                .into();
+            let headers = req
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.to_str().unwrap()));
+            let signable =
+                SignableRequest::new("PUT", uri.as_str(), headers, SignableBody::Bytes(b""))
+                    .unwrap();
+            sign(signable, &params)
+                .unwrap()
+                .into_parts()
+                .0
+                .apply_to_request_http1x(&mut req);
             assert_eq!(
-                handle_s3_request(State(state.clone()), req.body(Body::empty()).unwrap())
-                    .await
-                    .status(),
+                handle_s3_request(State(state.clone()), req).await.status(),
                 200
             );
         }

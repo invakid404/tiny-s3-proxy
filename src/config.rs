@@ -31,6 +31,7 @@ pub struct Config {
     pub s3_listen_addr: String,
     pub admin_listen_addr: String,
     pub frontend_bucket: String,
+    pub frontend_virtual_host_suffix: Option<String>,
     pub auth_mode: AuthMode,
     pub allowed_frontend_keys: Vec<String>,
 
@@ -84,6 +85,9 @@ impl Config {
             s3_listen_addr: get_env_or_default("S3_LISTEN_ADDR", "0.0.0.0:8080"),
             admin_listen_addr: get_env_or_default("ADMIN_LISTEN_ADDR", "0.0.0.0:9090"),
             frontend_bucket: get_env_required("FRONTEND_BUCKET")?,
+            frontend_virtual_host_suffix: env::var("FRONTEND_VIRTUAL_HOST_SUFFIX")
+                .ok()
+                .filter(|v| !v.is_empty()),
             auth_mode: parse_auth_mode(&get_env_or_default("AUTH_MODE", "trusted_internal"))?,
             allowed_frontend_keys: get_env_comma_separated("ALLOWED_FRONTEND_KEYS"),
 
@@ -171,6 +175,21 @@ impl Config {
                     path.display()
                 ),
             });
+        }
+
+        if let Some(suffix) = &config.frontend_virtual_host_suffix
+            && (suffix.len() + config.frontend_bucket.len() + 1 > 253
+                || suffix.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                }))
+        {
+            return Err(ConfigError::ValidationError{reason:"FRONTEND_VIRTUAL_HOST_SUFFIX must be a DNS suffix without a port, scheme or leading dot".into()});
         }
 
         // Reject URL-embedded credentials in BACKEND_ENDPOINT at config load.
@@ -345,6 +364,7 @@ mod tests {
         "S3_LISTEN_ADDR",
         "ADMIN_LISTEN_ADDR",
         "FRONTEND_BUCKET",
+        "FRONTEND_VIRTUAL_HOST_SUFFIX",
         "AUTH_MODE",
         "ALLOWED_FRONTEND_KEYS",
         "BACKEND_ENDPOINT",
@@ -424,6 +444,23 @@ mod tests {
     }
 
     #[test]
+    fn virtual_host_suffix_requires_dns_labels() {
+        for suffix in [
+            "proxy.test",
+            ".proxy.test",
+            "proxy.test:80",
+            "https://proxy.test",
+            "proxy..test",
+        ] {
+            let mut vars = required_env_vars();
+            vars.push(("FRONTEND_VIRTUAL_HOST_SUFFIX", suffix));
+            with_env_vars(&vars, || {
+                assert_eq!(Config::from_env().is_ok(), suffix == "proxy.test")
+            });
+        }
+    }
+
+    #[test]
     fn test_defaults_with_required_vars() {
         with_env_vars(&required_env_vars(), || {
             let config = Config::from_env().expect("should parse");
@@ -433,6 +470,7 @@ mod tests {
             assert_eq!(config.auth_mode, AuthMode::TrustedInternal);
             assert!(config.allowed_frontend_keys.is_empty());
 
+            assert!(config.frontend_virtual_host_suffix.is_none());
             assert_eq!(config.backend_region, "auto");
             assert!(config.backend_use_path_style);
             assert!(!config.backend_allow_http);

@@ -40,6 +40,7 @@ pub fn default_proxy_test_config(
         s3_listen_addr: "127.0.0.1:0".to_string(),
         admin_listen_addr: "127.0.0.1:0".to_string(),
         frontend_bucket: TEST_BUCKET.to_string(),
+        frontend_virtual_host_suffix: None,
         auth_mode,
         allowed_frontend_keys: allowed_keys,
         backend_endpoint: backend_endpoint.to_string(),

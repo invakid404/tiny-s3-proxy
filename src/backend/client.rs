@@ -1249,6 +1249,7 @@ mod tests {
             s3_listen_addr: "0.0.0.0:8080".to_string(),
             admin_listen_addr: "0.0.0.0:9090".to_string(),
             frontend_bucket: "test-frontend".to_string(),
+            frontend_virtual_host_suffix: None,
             auth_mode: AuthMode::TrustedInternal,
             allowed_frontend_keys: vec![],
             backend_endpoint: "https://s3.example.com".to_string(),

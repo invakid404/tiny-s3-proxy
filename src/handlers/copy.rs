@@ -6,31 +6,10 @@ use crate::{
     s3::errors::S3Error,
 };
 use axum::body::{Body, to_bytes};
-use http::{HeaderValue, Request, Response, request::Parts};
+use http::{HeaderValue, Response, request::Parts};
 use std::{sync::Arc, time::SystemTime};
 
 const SOURCE: &str = "x-amz-copy-source";
-
-pub(super) fn destination_path(req: &Request<()>, frontend: &str) -> Option<String> {
-    if req.method() != http::Method::PUT || !req.headers().contains_key(SOURCE) {
-        return None;
-    }
-    let host = req
-        .uri()
-        .host()
-        .or_else(|| req.headers().get("host")?.to_str().ok()?.split(':').next());
-    let path = req.uri().path();
-    Some(
-        if host.is_some_and(|h| {
-            h.strip_prefix(frontend)
-                .is_some_and(|suffix| suffix.starts_with('.'))
-        }) {
-            format!("/{frontend}{path}")
-        } else {
-            path.to_owned()
-        },
-    )
-}
 
 // Validate the decoded key, including separators hidden by %2F. Retain the
 // original escaping for transport: %3F is key data, not a version delimiter.
@@ -107,13 +86,14 @@ pub(super) async fn handle<B: Backend + 'static, C: CacheStore + 'static>(
     state: Arc<AppState<B, C>>,
     mut parts: Parts,
     body: Body,
-    path: String,
     key: &str,
     operation: &'static str,
     id: String,
 ) -> Response<Body> {
     let is_part = operation == "UploadPartCopy";
-    let raw_key = path[1..].split_once('/').map_or("", |(_, key)| key);
+    let raw_key = parts.uri.path()[1..]
+        .split_once('/')
+        .map_or("", |(_, key)| key);
     let mapped = parts
         .headers
         .get(SOURCE)
@@ -218,49 +198,150 @@ async fn finish_copy<B: Backend, C: CacheStore>(
     )
     .await;
     let Ok(bytes) = result else {
+        tracing::warn!(
+            request_id = task_id,
+            operation,
+            backend_status,
+            "incomplete copy response; retaining any destination fence"
+        );
         return S3Error::internal_error("Incomplete copy response", task_id).to_response();
     };
     let complete = is_part
         || matches!(delivery, Some(passthrough::Delivery::NotSent))
         || (parts.status.is_client_error() && !matches!(parts.status.as_u16(), 408 | 499))
         || (parts.status == 200 && complete_copy(&bytes));
-    if purged
-        && complete
-        && let Some((store, batch)) = fence
-        && store.finish(batch).await.is_err()
-    {
-        tracing::warn!(request_id=%task_id,"failed to release copy cache fence");
+    if let Some((store, batch)) = fence {
+        if !purged || !complete {
+            tracing::warn!(
+                request_id = task_id,
+                operation,
+                backend_status,
+                purged,
+                complete,
+                "retaining unresolved copy cache fence"
+            );
+        } else if store.finish(batch).await.is_err() {
+            tracing::warn!(request_id = task_id, "failed to release copy cache fence");
+        }
     }
     Response::from_parts(parts, Body::from(bytes))
 }
 
+// A clean EOF (or even a 200) is not sufficient: S3 can report errors
+// inside the response. Accept only the flat S3 result with a single ETag.
+// This affects cache eligibility only; the SDK receives the original XML.
 fn complete_copy(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(copy_etag)
+        .is_some()
+}
+
+fn xml_char(c: char) -> bool {
+    matches!(c,'\t'|'\r'|'\n'|' '..='\u{d7ff}'|'\u{e000}'..='\u{fffd}'|'\u{10000}'..='\u{10ffff}')
+}
+
+fn copy_etag(xml: &str) -> Option<String> {
     use quick_xml::{Reader, events::Event};
-    let Ok(xml) = std::str::from_utf8(bytes) else {
-        return false;
-    };
+    if !xml.chars().all(xml_char) {
+        return None;
+    }
     let mut reader = Reader::from_str(xml);
     reader.config_mut().expand_empty_elements = true;
-    let expected = "CopyObjectResult";
-    let mut depth = 0;
-    let mut seen = false;
+    let mut root = false;
+    let mut closed = false;
+    let mut field = None;
+    let mut fields = std::collections::HashSet::new();
+    let mut text = String::new();
+    let mut etag = None;
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                if depth == 0 {
-                    if seen || e.local_name().as_ref() != expected {
-                        return false;
-                    }
-                    seen = true;
+        let first = reader.buffer_position() == 0;
+        match reader.read_event().ok()? {
+            Event::Decl(d) if first => {
+                let decl = quick_xml::events::BytesStart::from_content(d.as_ref(), 3);
+                let mut attrs = decl.attributes();
+                let version = attrs.next()?.ok()?;
+                if version.key.as_ref() != "version" || version.value.as_ref() != "1.0" {
+                    return None;
                 }
-                depth += 1;
+                let mut standalone = false;
+                for attr in attrs {
+                    let a = attr.ok()?;
+                    match a.key.as_ref() {
+                        "encoding" if !standalone && a.value.eq_ignore_ascii_case("UTF-8") => (),
+                        "standalone" if matches!(a.value.as_ref(), "yes" | "no") => {
+                            standalone = true
+                        }
+                        _ => return None,
+                    }
+                }
             }
-            Ok(Event::End(_)) if depth > 0 => depth -= 1,
-            Ok(Event::Eof) => return depth == 0 && seen,
-            Ok(Event::Decl(_)) if !seen => (),
-            Ok(Event::Text(t)) if depth > 0 || t.as_ref().trim().is_empty() => (),
-            Ok(_) if depth > 0 => (),
-            _ => return false,
+            Event::Start(e) if !root && e.name().as_ref() == "CopyObjectResult" => {
+                for attr in e.attributes() {
+                    let a = attr.ok()?;
+                    if a.key.as_ref() != "xmlns"
+                        || a.value.as_ref() != "http://s3.amazonaws.com/doc/2006-03-01/"
+                    {
+                        return None;
+                    }
+                }
+                root = true;
+            }
+            Event::Start(e) if root && !closed && field.is_none() => {
+                let name = e.name().as_ref().to_owned();
+                if !matches!(
+                    name.as_str(),
+                    "ETag"
+                        | "LastModified"
+                        | "ChecksumType"
+                        | "ChecksumCRC32"
+                        | "ChecksumCRC32C"
+                        | "ChecksumCRC64NVME"
+                        | "ChecksumSHA1"
+                        | "ChecksumSHA256"
+                        | "ChecksumSHA512"
+                        | "ChecksumMD5"
+                        | "ChecksumXXHASH64"
+                        | "ChecksumXXHASH3"
+                        | "ChecksumXXHASH128"
+                ) || e.attributes().next().is_some()
+                    || !fields.insert(name.clone())
+                {
+                    return None;
+                }
+                field = Some(name);
+                text.clear();
+            }
+            Event::Text(t) if field.is_some() && !t.as_ref().contains("]]>") => {
+                text.push_str(t.as_ref())
+            }
+            Event::Text(t)
+                if field.is_none()
+                    && t.as_ref()
+                        .bytes()
+                        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) => {}
+            Event::CData(t) if field.is_some() => text.push_str(t.as_ref()),
+            Event::GeneralRef(r) if field.is_some() => {
+                if let Some(ch) = r.resolve_char_ref().ok()? {
+                    if !xml_char(ch) {
+                        return None;
+                    }
+                    text.push(ch);
+                } else {
+                    text.push_str(quick_xml::escape::resolve_xml_entity(r.as_ref())?);
+                }
+            }
+            Event::End(_) if field.is_some() => {
+                if field.take()?.as_str() == "ETag" {
+                    if text.trim().trim_matches('"').trim().is_empty() {
+                        return None;
+                    }
+                    etag = Some(std::mem::take(&mut text));
+                }
+            }
+            Event::End(_) if root && !closed => closed = true,
+            Event::Eof if closed => return etag,
+            _ => return None,
         }
     }
 }
@@ -271,17 +352,52 @@ mod tests {
     use crate::handlers::{handle_s3_request, test_utils::*};
     use axum::extract::State;
 
+    use http::Request;
+
     #[test]
-    fn copy_virtual_host_keeps_bucket_prefix_in_key() {
-        let req = Request::put("/front/k")
-            .header("host", "front.proxy.test")
-            .header(SOURCE, "front/source")
-            .body(())
+    fn complete_copy_requires_one_usable_etag() {
+        let valid = r#"<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>&quot;abc&#x31;&quot;</ETag><LastModified>2026-12-19</LastModified></CopyObjectResult>"#;
+        assert!(complete_copy(valid.as_bytes()));
+        for invalid in [
+            "<ETag/>",
+            "<ETag>&#0;</ETag>",
+            "<ETag>a</ETag><ETag>b</ETag>",
+            "<ETag> </ETag>",
+            "<ETag><Error/></ETag>",
+            "<ETag>ok</ETag><LastModified>&bogus;</LastModified>",
+        ] {
+            assert!(!complete_copy(
+                format!("<CopyObjectResult>{invalid}</CopyObjectResult>").as_bytes()
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn reject_conflicting_copy_authorities() {
+        let state = build_app_state(MockBackend::new(), MockCache::new(), MockAuth::allow_all());
+        for suffix in ["", "?partNumber=1&uploadId=id"] {
+            let nonempty = Request::put(format!("/test-frontend/dst{suffix}"))
+                .header(SOURCE, "test-frontend/src")
+                .body(Body::from("unexpected"))
+                .unwrap();
+            assert_eq!(
+                handle_s3_request(State(state.clone()), nonempty)
+                    .await
+                    .status(),
+                400
+            );
+            let req = Request::put(format!(
+                "http://test-frontend.proxy.test/test-frontend/dst{suffix}"
+            ))
+            .header("host", "proxy.test")
+            .header(SOURCE, "test-frontend/src")
+            .body(Body::empty())
             .unwrap();
-        assert_eq!(
-            destination_path(&req, "front").as_deref(),
-            Some("/front/front/k")
-        );
+            assert_eq!(
+                handle_s3_request(State(state.clone()), req).await.status(),
+                403
+            );
+        }
     }
 
     #[tokio::test]
