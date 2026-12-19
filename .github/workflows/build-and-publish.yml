@@ -16,10 +16,17 @@ permissions:
 
 jobs:
   build-docker:
-    runs-on: ubuntu-latest
+    name: build-docker (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          # Build arm64 on a native arm64 runner. Under QEMU on an x64 runner
+          # the same build took 50-70 minutes.
+          - arch: arm64
+            runner: ubuntu-24.04-arm
 
     steps:
       - name: Checkout Repository
