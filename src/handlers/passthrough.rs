@@ -47,6 +47,7 @@ fn is_s3_request_header(name: &str) -> bool {
                 | "if-modified-since"
                 | "if-none-match"
                 | "if-unmodified-since"
+                | "origin" // The backend evaluates bucket CORS rules.
                 | "range"
                 | "x-amz-sdk-checksum-algorithm"
                 | "x-amz-decoded-content-length"
@@ -93,6 +94,16 @@ fn is_s3_request_header(name: &str) -> bool {
                 | "cf-copy-destination-if-unmodified-since"
                 | "cf-create-bucket-if-missing"
         )
+}
+
+// Only called for allowlisted inputs. Metadata keys can also contain "-if-".
+fn is_write_precondition(name: &str) -> bool {
+    name.starts_with("if-")
+        || name.starts_with("x-amz-if-")
+        || name.starts_with("x-amz-copy-source-if-")
+        || name.starts_with("x-amz-rename-source-if-")
+        || name == "x-amz-object-if-match"
+        || name.starts_with("cf-copy-destination-if-")
 }
 
 /// Compute the lowercase hex SHA-256 of `bytes`.
@@ -379,7 +390,18 @@ where
     let connection_nominated = collect_connection_nominated(original_headers);
     for (name, value) in original_headers {
         let name_str = name.as_str();
-        if !is_s3_request_header(name_str) || connection_nominated.iter().any(|h| h == name_str) {
+        if !is_s3_request_header(name_str) {
+            continue;
+        }
+        if connection_nominated.iter().any(|h| h == name_str) {
+            // Stripping an HTTP or S3 precondition would make the write unconditional.
+            if matches!(method, "PUT" | "POST" | "DELETE") && is_write_precondition(name_str) {
+                return S3Error::invalid_request(
+                    "Connection cannot nominate a write precondition",
+                    request_id,
+                )
+                .to_response();
+            }
             continue;
         }
         if std::str::from_utf8(value.as_bytes()).is_err() {
@@ -1164,6 +1186,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn range_get_signs_origin_and_returns_backend_cors_header() {
+        let origin = "https://app.example";
+        let mock = MockUpstream::new(206);
+        mock.response_headers
+            .lock()
+            .await
+            .push(("access-control-allow-origin".into(), origin.into()));
+        let addr = start_mock_upstream(mock.clone()).await;
+        let state = build_passthrough_state(test_config_for_passthrough(&addr));
+        let req = http::Request::get("/test-frontend/prefix/object")
+            .header("origin", origin)
+            .header("range", "bytes=0-1")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = crate::handlers::handle_s3_request(axum::extract::State(state), req).await;
+        let (_, _, headers, _) = mock.requests.lock().await.pop().unwrap();
+        assert_eq!(headers["origin"], origin);
+        assert_eq!(headers["range"], "bytes=0-1");
+        assert_wire_headers(
+            &headers,
+            "host;origin;range;x-amz-content-sha256;x-amz-date",
+        );
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.headers()["access-control-allow-origin"], origin);
+    }
+
+    #[tokio::test]
+    async fn conditional_writes_reject_connection_nominated_preconditions() {
+        let mock = MockUpstream::new(200);
+        let addr = start_mock_upstream(mock.clone()).await;
+        let state = build_passthrough_state(test_config_for_passthrough(&addr));
+        for (method, name, value) in [
+            ("PUT", "If-None-Match", "*"),
+            ("PUT", "If-Match", "\"etag\""),
+            ("DELETE", "x-amz-if-match-size", "42"),
+        ] {
+            let req = http::Request::builder()
+                .method(method)
+                .uri("/test-frontend/key")
+                .header(name, value)
+                .header("connection", format!("keep-alive, {name}"))
+                .body(Body::empty())
+                .unwrap();
+            let response =
+                crate::handlers::handle_s3_request(axum::extract::State(state.clone()), req).await;
+            assert_eq!(response.status(), 400);
+        }
+        assert_eq!(mock.received_count.load(Ordering::SeqCst), 0);
+        assert_eq!(state.backend.total_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn passthrough_signs_write_and_multipart_modifiers() {
         use crate::handlers::modifiers::{MULTIPART_CHECKSUM_HEADERS, WRITE_MODIFYING_BASE};
 
@@ -1218,6 +1293,8 @@ mod tests {
                 .header("content-length", "4")
                 .header("content-type", "application/octet-stream")
                 .header("if-none-match", "*")
+                .header("connection", "x-amz-meta-if-present")
+                .header("x-amz-meta-if-present", "hop-by-hop")
                 .header("x-amz-checksum-crc32", "2H9+DA==")
                 .header("x-amz-sdk-checksum-algorithm", "CRC32")
                 .header(
