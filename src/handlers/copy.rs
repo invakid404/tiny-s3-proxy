@@ -105,7 +105,14 @@ pub(super) async fn handle<B: Backend + 'static, C: CacheStore + 'static>(
             // that turn a conditional copy into an unconditional overwrite.
             && !passthrough::collect_connection_nominated(&parts.headers)
                 .iter()
-                .any(|name| name.starts_with("x-amz-") || matches!(name.as_str(), "if-match" | "if-none-match"))
+                .any(|name| {
+                    name.starts_with("x-amz-")
+                        || name.starts_with("cf-copy-destination-if-")
+                        || matches!(
+                            name.as_str(),
+                            "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since"
+                        )
+                })
     }) else {
         let source_bucket = passthrough::source_bucket(&parts.headers);
         let query_names = if is_part { "partNumber,uploadId" } else { "" };

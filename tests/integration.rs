@@ -5803,6 +5803,48 @@ async fn delete_objects_validates_sha512_before_dispatch() {
 }
 
 #[tokio::test]
+#[ignore] // Requires Docker with versity/versitygw image
+async fn copy_object_with_sdk_headers_replaces_metadata() {
+    let (_container, endpoint) = start_versitygw().await;
+    let backend = build_raw_s3_client(&endpoint, TEST_ACCESS_KEY, TEST_SECRET_KEY).await;
+    backend
+        .create_bucket()
+        .bucket(TEST_BUCKET)
+        .send()
+        .await
+        .unwrap();
+    let (client, http, proxy, _dir) = build_proxy_stack(&endpoint).await;
+    put_object(&client, "prefix/src", b"copy me").await;
+
+    let response = http
+        .put(format!("{proxy}/{TEST_BUCKET}/prefix/dest?x-id=CopyObject"))
+        .header("x-amz-copy-source", format!("{TEST_BUCKET}/prefix/src"))
+        .header("x-amz-metadata-directive", "REPLACE")
+        .header("x-amz-meta-bundle", "new")
+        .header("accept", "*/*")
+        .header("amz-sdk-request", "attempt=1; max=3")
+        .header(
+            "amz-sdk-invocation-id",
+            "85dda7a5-7971-40fe-bdd4-ed7e9f5b4b83",
+        )
+        .header("user-agent", "aws-sdk-js/3.1092.0 ua/2.1")
+        .header("x-amz-user-agent", "aws-sdk-js/3.1092.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let copied = backend
+        .get_object()
+        .bucket(TEST_BUCKET)
+        .key("prefix/dest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copied.metadata().unwrap()["bundle"], "new");
+    assert_eq!(copied.body.collect().await.unwrap().into_bytes(), "copy me");
+}
+
+#[tokio::test]
 #[ignore]
 async fn copy_object_mapped_bucket_preserves_source_cache() {
     let (_container, endpoint) = start_versitygw().await;
@@ -5903,7 +5945,17 @@ async fn copy_destination_conditions_are_never_silently_removed() {
             c.backend_bucket = "backend-only".into()
         })
         .await;
-    for (header, value) in [("If-Match", r#""previous""#), ("If-None-Match", "*")] {
+    let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    for (header, value) in [
+        ("if-match", r#""previous""#),
+        ("if-none-match", "*"),
+        ("if-modified-since", date),
+        ("if-unmodified-since", date),
+        ("cf-copy-destination-if-match", r#""previous""#),
+        ("cf-copy-destination-if-none-match", "*"),
+        ("cf-copy-destination-if-modified-since", date),
+        ("cf-copy-destination-if-unmodified-since", date),
+    ] {
         let copy = |suffix: &str| {
             http.put(format!("{proxy}/{TEST_BUCKET}/dst{suffix}"))
                 .header("x-amz-copy-source", format!("{TEST_BUCKET}/src"))
@@ -5924,6 +5976,12 @@ async fn copy_destination_conditions_are_never_silently_removed() {
             assert_eq!(response.status(), 200);
             let headers = received.try_recv().unwrap();
             assert_eq!(headers[header], value);
+            let auth = headers["authorization"].to_str().unwrap();
+            let signed = auth
+                .split(',')
+                .find_map(|p| p.trim().strip_prefix("SignedHeaders="))
+                .unwrap();
+            assert!(signed.split(';').any(|name| name == header));
         }
     }
 }
