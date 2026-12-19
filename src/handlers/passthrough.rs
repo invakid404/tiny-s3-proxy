@@ -46,6 +46,7 @@ fn is_s3_request_header(name: &str) -> bool {
                 | "if-match"
                 | "if-modified-since"
                 | "if-none-match"
+                | "if-range"
                 | "if-unmodified-since"
                 | "origin" // The backend evaluates bucket CORS rules.
                 | "range"
@@ -853,13 +854,16 @@ mod tests {
         }
     }
 
-    /// Spin up a mock upstream HTTP server. Returns (address, mock_state).
+    /// Spin up the mock upstream HTTP server and return its base URL.
     async fn start_mock_upstream(mock: Arc<MockUpstream>) -> String {
         let app = axum::Router::new()
             .route("/{*path}", any(mock_handler))
             .route("/", any(mock_handler))
-            .with_state(mock.clone());
+            .with_state(mock);
+        start_upstream(app).await
+    }
 
+    async fn start_upstream(app: axum::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1211,6 +1215,54 @@ mod tests {
         );
         assert_eq!(response.status(), 206);
         assert_eq!(response.headers()["access-control-allow-origin"], origin);
+    }
+
+    #[tokio::test]
+    async fn range_get_signs_if_range_and_preserves_full_or_partial_response() {
+        use http::StatusCode;
+
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/test-backend/object",
+            axum::routing::get(move |headers: HeaderMap| async move {
+                // A missing validator makes the range unconditional.
+                let partial = headers.contains_key("range")
+                    && headers.get("if-range").is_none_or(|v| v == "\"new\"");
+                tx.send(headers).unwrap();
+                if partial {
+                    (StatusCode::PARTIAL_CONTENT, "OBJECT")
+                } else {
+                    (StatusCode::OK, "NEW-OBJECT")
+                }
+            }),
+        );
+        let addr = start_upstream(app).await;
+        let state = build_passthrough_state(test_config_for_passthrough(&addr));
+        for (validator, status, expected) in [
+            ("\"old\"", StatusCode::OK, "NEW-OBJECT"),
+            ("\"new\"", StatusCode::PARTIAL_CONTENT, "OBJECT"),
+        ] {
+            let req = http::Request::get("/test-frontend/object")
+                .header("range", "bytes=4-")
+                .header("if-range", validator)
+                .body(Body::empty())
+                .unwrap();
+            let response =
+                crate::handlers::handle_s3_request(axum::extract::State(state.clone()), req).await;
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body, expected);
+
+            let headers = received.try_recv().unwrap();
+            assert_eq!(headers["range"], "bytes=4-");
+            assert_eq!(headers["if-range"], validator);
+            assert_wire_headers(
+                &headers,
+                "host;if-range;range;x-amz-content-sha256;x-amz-date",
+            );
+        }
     }
 
     #[tokio::test]
