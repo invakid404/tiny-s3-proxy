@@ -101,9 +101,11 @@ pub(super) async fn handle<B: Backend + 'static, C: CacheStore + 'static>(
     let Some(source) = mapped.filter(|_| {
         valid_key(raw_key)
             && parts.headers.get_all(SOURCE).iter().count() == 1
+            // The transport strips Connection-nominated headers. Never let
+            // that turn a conditional copy into an unconditional overwrite.
             && !passthrough::collect_connection_nominated(&parts.headers)
                 .iter()
-                .any(|name| name.starts_with("x-amz-"))
+                .any(|name| name.starts_with("x-amz-") || matches!(name.as_str(), "if-match" | "if-none-match"))
     }) else {
         let source_bucket = passthrough::source_bucket(&parts.headers);
         let query_names = if is_part { "partNumber,uploadId" } else { "" };
@@ -242,13 +244,19 @@ fn xml_char(c: char) -> bool {
 }
 
 fn copy_etag(xml: &str) -> Option<String> {
-    use quick_xml::{Reader, events::Event};
+    use quick_xml::{
+        events::Event,
+        name::{Namespace, PrefixDeclaration, ResolveResult},
+        reader::NsReader,
+    };
+    const S3_NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
     if !xml.chars().all(xml_char) {
         return None;
     }
-    let mut reader = Reader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     reader.config_mut().expand_empty_elements = true;
-    let mut root = false;
+    reader.config_mut().check_comments = true;
+    let mut root_ns = None;
     let mut closed = false;
     let mut field = None;
     let mut fields = std::collections::HashSet::new();
@@ -256,7 +264,9 @@ fn copy_etag(xml: &str) -> Option<String> {
     let mut etag = None;
     loop {
         let first = reader.buffer_position() == 0;
-        match reader.read_event().ok()? {
+        let (namespace, event) = reader.read_resolved_event().ok()?;
+        match event {
+            Event::Comment(_) => (),
             Event::Decl(d) if first => {
                 let decl = quick_xml::events::BytesStart::from_content(d.as_ref(), 3);
                 let mut attrs = decl.attributes();
@@ -276,19 +286,40 @@ fn copy_etag(xml: &str) -> Option<String> {
                     }
                 }
             }
-            Event::Start(e) if !root && e.name().as_ref() == "CopyObjectResult" => {
+            Event::Start(e) if !closed && field.is_none() => {
+                // Accept the legacy namespace-free form or the S3 namespace
+                // throughout. Aliases may change, but the namespace may not.
+                let ns = match namespace {
+                    ResolveResult::Unbound => None,
+                    ResolveResult::Bound(Namespace(S3_NS)) => Some(S3_NS),
+                    _ => return None,
+                };
                 for attr in e.attributes() {
                     let a = attr.ok()?;
-                    if a.key.as_ref() != "xmlns"
-                        || a.value.as_ref() != "http://s3.amazonaws.com/doc/2006-03-01/"
+                    // Unused declarations (e.g. xmlns:xsi) don't change the
+                    // element's resolved name. Still reject malformed values.
+                    let binding = a.key.as_namespace_binding()?;
+                    let uri = quick_xml::escape::unescape(&a.value).ok()?;
+                    if a.value.contains('<') || !uri.chars().all(xml_char) {
+                        return None;
+                    }
+                    if let PrefixDeclaration::Named(prefix) = binding
+                        && (prefix.is_empty() || prefix.contains(':') || uri.is_empty())
                     {
                         return None;
                     }
                 }
-                root = true;
-            }
-            Event::Start(e) if root && !closed && field.is_none() => {
-                let name = e.name().as_ref().to_owned();
+                let name = e.local_name().as_ref().to_owned();
+                let Some(root) = root_ns else {
+                    if name != "CopyObjectResult" {
+                        return None;
+                    }
+                    root_ns = Some(ns);
+                    continue;
+                };
+                if ns != root {
+                    return None;
+                }
                 if !matches!(
                     name.as_str(),
                     "ETag"
@@ -304,8 +335,7 @@ fn copy_etag(xml: &str) -> Option<String> {
                         | "ChecksumXXHASH64"
                         | "ChecksumXXHASH3"
                         | "ChecksumXXHASH128"
-                ) || e.attributes().next().is_some()
-                    || !fields.insert(name.clone())
+                ) || !fields.insert(name.clone())
                 {
                     return None;
                 }
@@ -339,7 +369,7 @@ fn copy_etag(xml: &str) -> Option<String> {
                     etag = Some(std::mem::take(&mut text));
                 }
             }
-            Event::End(_) if root && !closed => closed = true,
+            Event::End(_) if root_ns.is_some() && !closed => closed = true,
             Event::Eof if closed => return etag,
             _ => return None,
         }
@@ -369,6 +399,52 @@ mod tests {
             assert!(!complete_copy(
                 format!("<CopyObjectResult>{invalid}</CopyObjectResult>").as_bytes()
             ));
+        }
+    }
+
+    #[test]
+    fn copy_result_resolves_s3_namespaces() {
+        let ns = "http://s3.amazonaws.com/doc/2006-03-01/";
+        for xml in [
+            format!(
+                r#"<s:CopyObjectResult xmlns:s="{ns}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><s:ETag>abc</s:ETag></s:CopyObjectResult>"#
+            ),
+            format!(
+                r#"<CopyObjectResult xmlns="{ns}"><x:ETag xmlns:x="{ns}">abc</x:ETag></CopyObjectResult>"#
+            ),
+        ] {
+            assert_eq!(copy_etag(&xml).as_deref(), Some("abc"));
+        }
+        for xml in [
+            format!(
+                r#"<s:CopyObjectResult xmlns:s="{ns}"><s:ETag xmlns:s="urn:other">abc</s:ETag></s:CopyObjectResult>"#
+            ),
+            format!(
+                r#"<CopyObjectResult xmlns="{ns}"><ETag xmlns="">abc</ETag></CopyObjectResult>"#
+            ),
+            format!(
+                r#"<CopyObjectResult xmlns="{ns}"><ETag>a</ETag><s:ETag xmlns:s="{ns}">b</s:ETag></CopyObjectResult>"#
+            ),
+            r#"<s:CopyObjectResult xmlns:s="urn:other"><s:ETag>abc</s:ETag></s:CopyObjectResult>"#
+                .into(),
+            "<CopyObjectResult><s:ETag>abc</s:ETag></CopyObjectResult>".into(),
+            r#"<CopyObjectResult xmlns:x="&bogus;"><ETag>abc</ETag></CopyObjectResult>"#.into(),
+        ] {
+            assert!(!complete_copy(xml.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn copy_result_ignores_only_valid_comments() {
+        let xml = "<!--before--><CopyObjectResult><!--field--><ETag>a<!--ignored-->bc</ETag></CopyObjectResult><!--after-->";
+        assert_eq!(copy_etag(xml).as_deref(), Some("abc"));
+        for invalid in [
+            "<!--bad--comment--><CopyObjectResult><ETag>abc</ETag></CopyObjectResult>",
+            "<CopyObjectResult><ETag><!--abc--></ETag></CopyObjectResult>",
+            "<CopyObjectResult><!--<ETag>abc</ETag>--></CopyObjectResult>",
+            "<CopyObjectResult><ETag>abc</ETag><!--ok--><Error/></CopyObjectResult>",
+        ] {
+            assert!(!complete_copy(invalid.as_bytes()));
         }
     }
 

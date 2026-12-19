@@ -5889,6 +5889,46 @@ async fn copy_strict_auth_and_scope() {
 }
 
 #[tokio::test]
+async fn copy_destination_conditions_are_never_silently_removed() {
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move |headers: http::HeaderMap| {
+        sent.send(headers).unwrap();
+        async { "<CopyObjectResult><ETag>copied</ETag></CopyObjectResult>" }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_, http, proxy, _dir) =
+        build_proxy_stack_with_opts(&endpoint, tempfile::tempdir().unwrap(), |c| {
+            c.backend_bucket = "backend-only".into()
+        })
+        .await;
+    for (header, value) in [("If-Match", r#""previous""#), ("If-None-Match", "*")] {
+        let copy = |suffix: &str| {
+            http.put(format!("{proxy}/{TEST_BUCKET}/dst{suffix}"))
+                .header("x-amz-copy-source", format!("{TEST_BUCKET}/src"))
+                .header(header, value)
+        };
+        for suffix in ["", "?partNumber=1&uploadId=id"] {
+            let response = copy(suffix)
+                .header("connection", format!("keep-alive, {header}"))
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                received.try_recv().is_err(),
+                "nominated {header} reached backend"
+            );
+            assert_eq!(response.status(), 403);
+            let response = copy(suffix).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            let headers = received.try_recv().unwrap();
+            assert_eq!(headers[header], value);
+        }
+    }
+}
+
+#[tokio::test]
 async fn copy_ambiguous_failure_blocks_stale_destination() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let error = "<Error><Code>InternalError</Code></Error>";
@@ -5897,6 +5937,18 @@ async fn copy_ambiguous_failure_blocks_stale_destination() {
         ("", 200, error, false),
         ("", 412, error, true),
         ("?uploadId=u&partNumber=1", 503, error, true),
+        (
+            "",
+            200,
+            r#"<!--before--><s:CopyObjectResult xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/"><s:ETag>ok</s:ETag></s:CopyObjectResult><!--after-->"#,
+            true,
+        ),
+        (
+            "",
+            200,
+            r#"<s:CopyObjectResult xmlns:s="urn:other"><s:ETag>ok</s:ETag></s:CopyObjectResult>"#,
+            false,
+        ),
         ("", 200, "<CopyObjectResult/>", false),
         (
             "",

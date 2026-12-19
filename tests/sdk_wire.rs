@@ -495,10 +495,16 @@ async fn copy_sdk_wire() {
             format!("/backend-only/{key}")
         );
         assert_eq!(wire.header("x-amz-copy-source-if-match"), Some("\"etag\""));
+        let signed_headers = wire
+            .header("authorization")
+            .unwrap()
+            .split(',')
+            .find_map(|param| param.trim().strip_prefix("SignedHeaders="))
+            .expect("missing SignedHeaders");
         assert!(
-            wire.header("authorization")
-                .unwrap()
-                .contains("x-amz-copy-source")
+            signed_headers
+                .split(';')
+                .any(|name| name == "x-amz-copy-source")
         );
         assert!(wire.body().is_empty());
         if part {
