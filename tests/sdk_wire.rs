@@ -421,3 +421,102 @@ async fn delete_objects_wire() {
         assert!(wire.header("x-amz-sdk-checksum-algorithm").is_none());
     }
 }
+
+#[tokio::test]
+async fn copy_sdk_wire() {
+    use aws_sdk_s3::types::{ChecksumAlgorithm, MetadataDirective, TaggingDirective};
+    use tiny_s3_proxy::config::AuthMode;
+    for part in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let captured = read_http_request(&mut socket).await.unwrap();
+            let root = if part {
+                "CopyPartResult"
+            } else {
+                "CopyObjectResult"
+            };
+            let xml = format!("<{root}><ETag>copied</ETag></{root}>");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                xml.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            captured
+        });
+        let (client, _, _, _dir) = common::build_proxy_stack_inner(
+            &endpoint,
+            AuthMode::TrustedInternal,
+            vec![],
+            tempfile::tempdir().unwrap(),
+            |c| {
+                c.backend_bucket = "backend-only".into();
+                c.passthrough_unsigned_payload = part;
+            },
+        )
+        .await;
+        let key = "dir/a%20b%2B%25%3F%23%26%E9%9B%AA?versionId=v%2B1%3D";
+        let source = format!("{}/{key}", common::TEST_BUCKET);
+        if part {
+            let out = client
+                .upload_part_copy()
+                .bucket(common::TEST_BUCKET)
+                .key("d st")
+                .copy_source(format!("/{source}"))
+                .copy_source_range("bytes=1-9")
+                .copy_source_if_match("\"etag\"")
+                .part_number(7)
+                .upload_id("id+/=")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(out.copy_part_result().unwrap().e_tag(), Some("copied"));
+        } else {
+            let out = client
+                .copy_object()
+                .bucket(common::TEST_BUCKET)
+                .key("d st")
+                .copy_source(source)
+                .copy_source_if_match("\"etag\"")
+                .metadata_directive(MetadataDirective::Replace)
+                .metadata("abc", "def")
+                .tagging_directive(TaggingDirective::Replace)
+                .tagging("a=b")
+                .checksum_algorithm(ChecksumAlgorithm::Sha256)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(out.copy_object_result().unwrap().e_tag(), Some("copied"));
+        }
+        let wire = server.await.unwrap();
+        assert_eq!(
+            wire.header("x-amz-copy-source").unwrap(),
+            format!("/backend-only/{key}")
+        );
+        assert_eq!(wire.header("x-amz-copy-source-if-match"), Some("\"etag\""));
+        assert!(
+            wire.header("authorization")
+                .unwrap()
+                .contains("x-amz-copy-source")
+        );
+        assert!(wire.body().is_empty());
+        if part {
+            assert!(wire.raw.starts_with(
+                b"PUT /backend-only/d%20st?partNumber=7&uploadId=id%2B%2F%3D HTTP/1.1"
+            ));
+            assert_eq!(wire.header("x-amz-copy-source-range"), Some("bytes=1-9"));
+        } else {
+            assert!(wire.raw.starts_with(b"PUT /backend-only/d%20st HTTP/1.1"));
+            for (name, value) in [
+                ("x-amz-metadata-directive", "REPLACE"),
+                ("x-amz-meta-abc", "def"),
+                ("x-amz-tagging-directive", "REPLACE"),
+                ("x-amz-tagging", "a=b"),
+                ("x-amz-checksum-algorithm", "SHA256"),
+            ] {
+                assert_eq!(wire.header(name), Some(value));
+            }
+        }
+    }
+}

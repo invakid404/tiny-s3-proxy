@@ -5780,3 +5780,150 @@ async fn delete_objects_validates_sha512_before_dispatch() {
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(status == 200));
     }
 }
+
+#[tokio::test]
+#[ignore]
+async fn copy_object_mapped_bucket_preserves_source_cache() {
+    let (_container, endpoint) = start_versitygw().await;
+    let backend = build_raw_s3_client(&endpoint, TEST_ACCESS_KEY, TEST_SECRET_KEY).await;
+    backend
+        .create_bucket()
+        .bucket("backend-only")
+        .send()
+        .await
+        .unwrap();
+    let (client, http, proxy, _dir) =
+        build_proxy_stack_with_opts(&endpoint, tempfile::tempdir().unwrap(), |c| {
+            c.backend_bucket = "backend-only".into()
+        })
+        .await;
+    let src = "script_bundle/source.js";
+    let dst = "script_bundle/destination.js";
+    for (key, value) in [(src, b"new"), (dst, b"old")] {
+        put_object(&client, key, value).await;
+        assert_eq!(raw_get(&http, &proxy, key).await.1, value);
+        assert_eq!(raw_get(&http, &proxy, key).await.2.as_deref(), Some("HIT"));
+    }
+    let copied = client
+        .copy_object()
+        .bucket(TEST_BUCKET)
+        .key(dst)
+        .copy_source(format!("{TEST_BUCKET}/{src}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(copied.copy_object_result().unwrap().e_tag().is_some());
+    assert_eq!(raw_get(&http, &proxy, src).await.2.as_deref(), Some("HIT"));
+    let (_, bytes, status) = raw_get(&http, &proxy, dst).await;
+    assert_eq!(bytes, b"new");
+    assert_eq!(status.as_deref(), Some("MISS"));
+    assert_eq!(raw_get(&http, &proxy, dst).await.2.as_deref(), Some("HIT"));
+}
+
+#[tokio::test]
+async fn copy_strict_auth_and_scope() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async { "<CopyObjectResult><ETag>ok</ETag></CopyObjectResult>" }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (client, bad, _, _dir, _file) = build_strict_proxy_stack(&endpoint).await;
+    let copy = |c: &aws_sdk_s3::Client, bucket: &str| {
+        c.copy_object()
+            .bucket(TEST_BUCKET)
+            .key("dst")
+            .copy_source(format!("{bucket}/src"))
+    };
+    for (c, bucket) in [(&bad, TEST_BUCKET), (&client, "other")] {
+        let err = copy(c, bucket).send().await.unwrap_err();
+        assert_eq!(err.raw_response().unwrap().status().as_u16(), 403);
+    }
+    let signed = client
+        .put_object()
+        .bucket(TEST_BUCKET)
+        .key("dst")
+        .presigned(
+            aws_sdk_s3::presigning::PresigningConfig::expires_in(std::time::Duration::from_secs(
+                60,
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .put(signed.uri())
+        .header("x-amz-copy-source", format!("{TEST_BUCKET}/src"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    copy(&client, TEST_BUCKET).send().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn copy_ambiguous_failure_blocks_stale_destination() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (suffix, status) in [
+        ("", 502),
+        ("", 200),
+        ("", 412),
+        ("?uploadId=u&partNumber=1", 503),
+    ] {
+        let changed = Arc::new(AtomicBool::new(false));
+        let copied = changed.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(move |method: http::Method| {
+            let copied = copied.clone();
+            async move {
+                if method == http::Method::PUT {
+                    return (
+                        http::StatusCode::from_u16(status).unwrap(),
+                        "<Error><Code>InternalError</Code></Error>",
+                    );
+                }
+                (
+                    http::StatusCode::OK,
+                    if copied.load(Ordering::SeqCst) {
+                        "new"
+                    } else {
+                        "old"
+                    },
+                )
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_, http, proxy, _dir) =
+            build_proxy_stack_with_opts(&endpoint, tempfile::tempdir().unwrap(), |c| {
+                c.backend_bucket = "backend-only".into()
+            })
+            .await;
+        let dst = "script_bundle/dst";
+        assert_eq!(raw_get(&http, &proxy, dst).await.1, b"old");
+        assert_eq!(raw_get(&http, &proxy, dst).await.2.as_deref(), Some("HIT"));
+        let result = http
+            .put(format!("{proxy}/{TEST_BUCKET}/{dst}{suffix}"))
+            .header("x-amz-copy-source", format!("/{TEST_BUCKET}/src"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), status);
+        assert!(result.text().await.unwrap().contains("InternalError"));
+        if status == 412 || !suffix.is_empty() {
+            assert_eq!(raw_get(&http, &proxy, dst).await.2.as_deref(), Some("MISS"));
+            assert_eq!(raw_get(&http, &proxy, dst).await.2.as_deref(), Some("HIT"));
+            continue;
+        }
+
+        assert_ne!(raw_get(&http, &proxy, dst).await.2.as_deref(), Some("HIT"));
+        changed.store(true, Ordering::SeqCst);
+        assert_eq!(raw_get(&http, &proxy, dst).await.1, b"new");
+    }
+}

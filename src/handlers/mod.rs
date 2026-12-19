@@ -1,4 +1,5 @@
 pub mod aws_chunked;
+mod copy;
 pub mod delete;
 mod delete_objects;
 pub mod get;
@@ -145,7 +146,13 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
     // without consuming the body (needed for PUT/POST handlers).
     let (parts, body) = req.into_parts();
     let parse_req = Request::from_parts(parts, ());
-    let parsed = parse_request(&parse_req);
+    // Route virtual-hosted copy requests without modifying the URI or Host
+    // used for inbound SigV4 verification.
+    let copy_path = copy::destination_path(&parse_req, &state.frontend_bucket);
+    let parsed = match &copy_path {
+        Some(path) => crate::s3::parse::parse_at_path(&parse_req, path),
+        None => parse_request(&parse_req),
+    };
     let (parts, _) = parse_req.into_parts();
     // `body` may need to be replaced after we buffer it for strict
     // payload-hash verification; rebind as mut for that branch.
@@ -251,6 +258,11 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
         let mut limit = state.config.max_request_body_bytes as usize;
         if matches!(parsed.operation, S3Operation::DeleteObjects { .. }) {
             limit = limit.min(delete_objects::MAX_BODY);
+        } else if matches!(
+            parsed.operation,
+            S3Operation::CopyObject { .. } | S3Operation::UploadPartCopy { .. }
+        ) {
+            limit = 0;
         }
         match axum::body::to_bytes(body, limit).await {
             Ok(bytes) => {
@@ -296,6 +308,34 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
                 route_to_passthrough(&state, &parts, body, &parsed.request_id).await
             } else {
                 head::handle_head(&state, &parsed, key).await
+            }
+        }
+        S3Operation::CopyObject { key, .. } | S3Operation::UploadPartCopy { key, .. } => {
+            // A signed ordinary PUT cannot authorize a copy by adding an
+            // unsigned source header after the signature was computed.
+            if verified.as_ref().is_some_and(|v| {
+                !v.signed_headers
+                    .iter()
+                    .any(|name| name == "x-amz-copy-source")
+            }) {
+                S3Error::access_denied(&parsed.request_id).to_response()
+            } else if let Err(e) = enforce_signed_streaming_decode_route(
+                verified.as_ref(),
+                WriteBodyRoute::Typed,
+                &parsed.request_id,
+            ) {
+                e.to_response()
+            } else {
+                copy::handle(
+                    state.clone(),
+                    parts,
+                    body,
+                    copy_path.expect("classified copy"),
+                    key,
+                    op_name,
+                    parsed.request_id.clone(),
+                )
+                .await
             }
         }
         S3Operation::PutObject { key, .. } => {

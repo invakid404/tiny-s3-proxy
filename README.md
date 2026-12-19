@@ -25,6 +25,8 @@ GET /bucket/key                          → GetObject (cached)
 HEAD /bucket/key                         → HeadObject
 PUT /bucket/key                          → PutObject → purge cache
 DELETE /bucket/key                       → DeleteObject → purge cache
+PUT /bucket/key + x-amz-copy-source       → CopyObject → purge destination
+PUT /bucket/key?partNumber=N&uploadId=ID + x-amz-copy-source → UploadPartCopy
 POST /bucket?delete                      → DeleteObjects → purge all requested keys
 GET /bucket?list-type=2&...              → ListObjectsV2 (passthrough)
 POST /bucket/key?uploads                 → CreateMultipartUpload
@@ -41,7 +43,7 @@ Requests are also routed through raw passthrough when they carry headers or quer
 - **PUT/DELETE/multipart** with operation-modifying `x-amz-*` headers not handled by the typed path (storage class, SSE, governance bypass, MFA, etc.)
 - **GET** `?uploadId` (ListParts), **GET** `?uploads` (ListMultipartUploads), and incomplete multipart query combinations
 
-Passthrough maps the frontend bucket to the configured backend bucket. CopyObject and UploadPartCopy (`x-amz-copy-source`) are refused, including same-bucket copies, because the source names a separate resource.
+Passthrough maps the frontend bucket to the configured backend bucket. CopyObject and UploadPartCopy accept only same-bucket copies. Use `x-amz-copy-source: /frontend-bucket/encoded-key?versionId=...` (leading slash and version optional). The proxy maps both buckets, preserves encoded keys, conditions, directives, checksums and part ranges, and invalidates only the destination. Both path-style and `frontend-bucket.endpoint` copy requests are supported. When the Host starts with `frontend-bucket.`, the entire path after the first slash is the destination key. Generic passthrough refuses copy-source headers. Part copies purge the destination but cannot publish an object until multipart completion. Ambiguous full copies use the same persistent cache blocks and recovery procedure as DeleteObjects.
 
 DeleteObjects accepts up to 1000 objects and at most 8 MiB of XML (or `MAX_REQUEST_BODY_BYTES` if lower). Before forwarding, the proxy records the affected key hashes in `.pending-delete-*` under `CACHE_DIR`. Reads bypass the cache and cannot refill these keys until the proxy receives a complete DeleteResult, a definitive client error, or evidence that the connection failed before dispatch, and purges the entries. Verbose results must account for every requested key and explicit version. The proxy syncs affected cache directories before removing the marker, then syncs the cache root. A timeout, incomplete response, or failed purge leaves this block in place across restarts. To restore caching after an unresolved batch, first confirm all outstanding deletes have settled, then restart with an empty cache directory. Removing just the markers could expose stale entries. The proxy refuses to start if a pending batch file cannot be read or decoded.
 

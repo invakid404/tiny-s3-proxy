@@ -71,7 +71,7 @@ fn has_length_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
 /// Per RFC 9110 Section 7.6.1, each token in `Connection` names a header
 /// that the sender considers hop-by-hop and that MUST be removed by the
 /// first intermediary.
-fn collect_connection_nominated(headers: &http::HeaderMap) -> Vec<String> {
+pub(super) fn collect_connection_nominated(headers: &http::HeaderMap) -> Vec<String> {
     let mut nominated = Vec::new();
     for conn_val in headers.get_all("connection") {
         if let Ok(s) = conn_val.to_str() {
@@ -93,7 +93,7 @@ pub(super) enum Delivery {
     NotSent,
 }
 
-fn source_bucket(headers: &http::HeaderMap) -> Option<String> {
+pub(super) fn source_bucket(headers: &http::HeaderMap) -> Option<String> {
     let source = headers.get("x-amz-copy-source")?.to_str().ok()?;
     let decoded = percent_encoding::percent_decode_str(source)
         .decode_utf8()
@@ -132,7 +132,7 @@ pub async fn handle_passthrough<B: Backend, C: CacheStore>(
     body: Body,
     request_id: &str,
 ) -> Response<Body> {
-    let response = handle_passthrough_with_clock(
+    let response = send_signed(
         state,
         method,
         path,
@@ -140,6 +140,7 @@ pub async fn handle_passthrough<B: Backend, C: CacheStore>(
         original_headers,
         body,
         request_id,
+        None,
         SystemTime::now,
     )
     .await;
@@ -196,7 +197,7 @@ pub async fn handle_passthrough<B: Backend, C: CacheStore>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_passthrough_with_clock<B, C, Now>(
+pub(super) async fn send_signed<B, C, Now>(
     state: &Arc<AppState<B, C>>,
     method: &str,
     path: &str,
@@ -204,6 +205,7 @@ async fn handle_passthrough_with_clock<B, C, Now>(
     original_headers: &http::HeaderMap,
     body: Body,
     request_id: &str,
+    source: Option<super::copy::MappedSource>,
     now: Now,
 ) -> Response<Body>
 where
@@ -330,6 +332,12 @@ where
             return S3Error::invalid_request("Invalid header encoding", request_id).to_response();
         }
         base_headers.append(name.clone(), value.clone());
+    }
+
+    // Generic callers cannot forward a copy header. Only the native handler
+    // can construct a mapped source. Insert it after hop-by-hop filtering.
+    if let Some(source) = source {
+        base_headers.insert("x-amz-copy-source", source.into_header());
     }
 
     // 5. Prepare credentials and signing settings outside the loop (they don't change).
@@ -1342,7 +1350,7 @@ mod tests {
             }
         };
 
-        let resp = handle_passthrough_with_clock(
+        let resp = send_signed(
             &state,
             "GET",
             "/test-backend/key",
@@ -1350,6 +1358,7 @@ mod tests {
             &headers,
             Body::empty(),
             "req-resign",
+            None,
             clock,
         )
         .await;
@@ -1754,6 +1763,95 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].1, "/test-backend/key?acl");
     }
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn copy_virtual_host_signed_mapping() {
+        use crate::auth::{credentials::StaticInboundCredentials, sigv4::SigV4Verifier};
+        use crate::handlers::handle_s3_request;
+        use axum::extract::State;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = test_config_for_passthrough(&format!("http://storage.test:{}", addr.port()));
+        cfg.backend_use_path_style = false;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let credentials = serde_json::json!({"version":1,"credentials":[{
+            "access_key_id":cfg.backend_access_key_id,"secret_access_key":cfg.backend_secret_access_key
+        }]});
+        std::fs::write(file.path(), credentials.to_string()).unwrap();
+        let verifier = Arc::new(SigV4Verifier::new(
+            Arc::new(StaticInboundCredentials::load_from_file(file.path()).unwrap()),
+            Duration::from_secs(60),
+        ));
+        let app = axum::Router::new().fallback(move |req: http::Request<Body>| {
+            let verifier = verifier.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                assert_eq!(
+                    parts.headers["host"],
+                    format!("test-backend.storage.test:{}", addr.port())
+                );
+                assert_eq!(parts.uri.path(), "/private-dest%20obj");
+                assert_eq!(
+                    parts.headers["x-amz-copy-source"],
+                    "/test-backend/private-source%3F%2B?versionId=v%2F1"
+                );
+                let bytes = axum::body::to_bytes(body, 1024).await.unwrap();
+                if let Err(e) = verifier
+                    .verify(&parts, "copy")
+                    .and_then(|v| verifier.verify_payload_hash(&v, &bytes, "copy"))
+                {
+                    return e.to_response();
+                }
+                if let Some(q) = parts.uri.query() {
+                    assert_eq!(q, "partNumber=3&uploadId=id%2B1");
+                    assert_eq!(parts.headers["x-amz-copy-source-range"], "bytes=0-9");
+                    Response::new(Body::from("<CopyPartResult/>"))
+                } else {
+                    Response::new(Body::from("<CopyObjectResult/>"))
+                }
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut state = build_passthrough_state(cfg);
+        Arc::get_mut(&mut state).unwrap().http_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("test-backend.storage.test", addr)
+            .build()
+            .unwrap();
+        for part in [true, false] {
+            let mut req = if part {
+                http::Request::put(
+                    "/private-dest%20obj?uploadId=id%2B1&partNumber=3&x-id=UploadPartCopy",
+                )
+                .header("x-amz-copy-source-range", "bytes=0-9")
+            } else {
+                http::Request::put("/private-dest%20obj?x-id=CopyObject")
+            };
+            req = req.header("host", "test-frontend.proxy.test").header(
+                "x-amz-copy-source",
+                "test-frontend/private-source%3F%2B?versionId=v%2F1",
+            );
+            assert_eq!(
+                handle_s3_request(State(state.clone()), req.body(Body::empty()).unwrap())
+                    .await
+                    .status(),
+                200
+            );
+        }
+        for value in [
+            "CopyObject",
+            "UploadPartCopy",
+            "test-frontend",
+            "test-backend",
+            "backend_status=",
+        ] {
+            assert!(logs_contain(value));
+        }
+        for value in ["private-source", "private-dest"] {
+            assert!(!logs_contain(value));
+        }
+    }
+
     #[tokio::test]
     async fn delete_wire_signature() {
         use crate::auth::{credentials::StaticInboundCredentials, sigv4::SigV4Verifier};

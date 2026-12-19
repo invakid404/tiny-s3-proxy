@@ -9,6 +9,14 @@ pub enum S3Operation {
         bucket: String,
         key: String,
     },
+    CopyObject {
+        bucket: String,
+        key: String,
+    },
+    UploadPartCopy {
+        bucket: String,
+        key: String,
+    },
     PutObject {
         bucket: String,
         key: String,
@@ -103,6 +111,8 @@ impl S3Operation {
         match self {
             Self::GetObject { .. } => "GetObject",
             Self::HeadObject { .. } => "HeadObject",
+            Self::CopyObject { .. } => "CopyObject",
+            Self::UploadPartCopy { .. } => "UploadPartCopy",
             Self::PutObject { .. } => "PutObject",
             Self::DeleteObjects { .. } => "DeleteObjects",
             Self::DeleteObject { .. } => "DeleteObject",
@@ -121,6 +131,8 @@ impl S3Operation {
         match self {
             S3Operation::GetObject { bucket, .. }
             | S3Operation::HeadObject { bucket, .. }
+            | S3Operation::CopyObject { bucket, .. }
+            | S3Operation::UploadPartCopy { bucket, .. }
             | S3Operation::PutObject { bucket, .. }
             | S3Operation::DeleteObjects { bucket }
             | S3Operation::DeleteObject { bucket, .. }
@@ -139,6 +151,8 @@ impl S3Operation {
         match self {
             S3Operation::GetObject { key, .. }
             | S3Operation::HeadObject { key, .. }
+            | S3Operation::CopyObject { key, .. }
+            | S3Operation::UploadPartCopy { key, .. }
             | S3Operation::PutObject { key, .. }
             | S3Operation::DeleteObject { key, .. }
             | S3Operation::CreateMultipartUpload { key, .. }
@@ -161,7 +175,8 @@ impl S3Operation {
     pub fn is_write(&self) -> bool {
         matches!(
             self,
-            S3Operation::PutObject { .. }
+            S3Operation::CopyObject { .. }
+                | S3Operation::PutObject { .. }
                 | S3Operation::DeleteObjects { .. }
                 | S3Operation::DeleteObject { .. }
                 | S3Operation::CompleteMultipartUpload { .. }
