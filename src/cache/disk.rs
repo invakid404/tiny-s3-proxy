@@ -902,11 +902,7 @@ impl DiskCache {
     /// Computes the hash once and derives both paths.
     fn paths_for_key(&self, key: &CacheKey) -> (PathBuf, PathBuf) {
         let hash = key.hash_hex();
-        let dir = self
-            .cache_dir
-            .join("objects")
-            .join(&hash[..2])
-            .join(&hash[2..4]);
+        let dir = super::pending::object_dir(&self.cache_dir, hash);
         let body = dir.join(format!("{hash}.body"));
         let meta = dir.join(format!("{hash}.meta.json"));
         (body, meta)
@@ -917,11 +913,7 @@ impl DiskCache {
     /// This survives process restarts, unlike an in-memory set.
     fn poison_path_for_key(&self, key: &CacheKey) -> PathBuf {
         let hash = key.hash_hex();
-        let dir = self
-            .cache_dir
-            .join("objects")
-            .join(&hash[..2])
-            .join(&hash[2..4]);
+        let dir = super::pending::object_dir(&self.cache_dir, hash);
         dir.join(format!("{hash}.poisoned"))
     }
 

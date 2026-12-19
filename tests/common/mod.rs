@@ -91,6 +91,33 @@ pub async fn build_proxy_stack_inner<F>(
 where
     F: FnOnce(&mut Config),
 {
+    let (sdk, http, url, dir, _) = build_proxy_with_flights(
+        backend_endpoint,
+        auth_mode,
+        allowed_keys,
+        cache_dir,
+        mutate_config,
+    )
+    .await;
+    (sdk, http, url, dir)
+}
+
+pub async fn build_proxy_with_flights<F>(
+    backend_endpoint: &str,
+    auth_mode: AuthMode,
+    allowed_keys: Vec<String>,
+    cache_dir: tempfile::TempDir,
+    mutate_config: F,
+) -> (
+    aws_sdk_s3::Client,
+    reqwest::Client,
+    String,
+    tempfile::TempDir,
+    Arc<cache::SingleFlight>,
+)
+where
+    F: FnOnce(&mut Config),
+{
     let mut config =
         default_proxy_test_config(backend_endpoint, auth_mode, allowed_keys, cache_dir.path());
     mutate_config(&mut config);
@@ -117,7 +144,7 @@ where
     let state = Arc::new(handlers::AppState {
         backend: Arc::new(s3_backend),
         cache: Arc::new(disk_cache),
-        singleflight,
+        singleflight: singleflight.clone(),
         auth: authenticator,
         inbound_sigv4: None,
         policy: cache_policy,
@@ -149,5 +176,11 @@ where
     let proxy_client = build_raw_s3_client(&proxy_endpoint, TEST_ACCESS_KEY, TEST_SECRET_KEY).await;
     let http_client = reqwest::Client::new();
 
-    (proxy_client, http_client, proxy_endpoint, cache_dir)
+    (
+        proxy_client,
+        http_client,
+        proxy_endpoint,
+        cache_dir,
+        singleflight,
+    )
 }

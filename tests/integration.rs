@@ -5570,7 +5570,14 @@ async fn delete_objects_orders_cache_fills_around_completion() {
         reading: Notify,
         resume: Notify,
     }
-    for outcome in ["timeout", "truncated", "rejected", "success"] {
+    for outcome in [
+        "timeout",
+        "truncated",
+        "omitted",
+        "entity",
+        "rejected",
+        "success",
+    ] {
         let backend = Arc::new(Backend::default());
         let mock = backend.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5589,11 +5596,21 @@ async fn delete_objects_orders_cache_fills_around_completion() {
                                 ))
                                 .unwrap();
                         }
+                        "omitted" => return Response::new(Body::from("<DeleteResult/>")),
+                        "entity" => {
+                            return Response::new(Body::from(concat!(
+                                "<DeleteResult><Error><Key>script_bundle/late.js</Key>",
+                                "<Message>&foo;</Message></Error></DeleteResult>"
+                            )));
+                        }
                         "timeout" => std::future::pending().await,
                         "truncated" => return Response::new(Body::from("<DeleteResult><Deleted>")),
                         _ => mock.deleted.store(true, Ordering::SeqCst),
                     }
-                    return Response::new(Body::from("<DeleteResult/>"));
+                    return Response::new(Body::from(concat!(
+                        "<DeleteResult><Deleted><Key>script_bundle/late.js</Key>",
+                        "</Deleted></DeleteResult>"
+                    )));
                 }
                 if mock.deleted.load(Ordering::SeqCst) {
                     return Response::builder()
@@ -5612,13 +5629,18 @@ async fn delete_objects_orders_cache_fills_around_completion() {
             }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (_, http, proxy, dir) =
-            build_proxy_stack_with_opts(&endpoint, tempfile::tempdir().unwrap(), |c| {
+        let (_, http, proxy, dir, flights) = common::build_proxy_with_flights(
+            &endpoint,
+            AuthMode::TrustedInternal,
+            vec![],
+            tempfile::tempdir().unwrap(),
+            |c| {
                 if outcome == "timeout" {
                     c.upstream_request_timeout_ms = 300;
                 }
-            })
-            .await;
+            },
+        )
+        .await;
         let key = "script_bundle/late.js";
         let read = || {
             let client = http.clone();
@@ -5633,7 +5655,15 @@ async fn delete_objects_orders_cache_fills_around_completion() {
             )
             .await
             .unwrap();
-            Some(task)
+            // Subscribe before the purge cancels this registry entry. The
+            // original leader still signals the receiver after commit_fill.
+            let cache::FlightResult::Follower { receiver } = flights
+                .try_acquire(&cache::key::CacheKey::new(TEST_BUCKET, key))
+                .await
+            else {
+                panic!("held GET must be leader")
+            };
+            Some((task, receiver))
         } else {
             None
         };
@@ -5660,15 +5690,23 @@ async fn delete_objects_orders_cache_fills_around_completion() {
                 .to_string_lossy()
                 .starts_with(".pending-delete-")
         });
-        assert_eq!(fenced, matches!(outcome, "timeout" | "truncated"));
+        assert_eq!(
+            fenced,
+            matches!(outcome, "timeout" | "truncated" | "omitted" | "entity")
+        );
         if outcome == "rejected" {
             assert_eq!(read().await.unwrap().2.as_deref(), Some("MISS"));
             assert_eq!(read().await.unwrap().2.as_deref(), Some("HIT"));
             continue;
         }
-        let old = if let Some(task) = early {
+        let old = if let Some((task, mut receiver)) = early {
             backend.resume.notify_one();
-            task.await.unwrap()
+            let old = task.await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+                .await
+                .expect("held fill timed out")
+                .expect("held fill never signaled");
+            old
         } else {
             // The backend hasn't committed yet. This read must not refill.
             let old = read().await.unwrap();
@@ -5678,5 +5716,67 @@ async fn delete_objects_orders_cache_fills_around_completion() {
         };
         assert_eq!(old.1, b"old");
         assert_eq!(read().await.unwrap().0, 404, "{outcome}");
+    }
+}
+
+#[tokio::test]
+async fn delete_objects_refused_connection_releases_fence() {
+    // Use the same non-ephemeral loopback port as the mock config.
+    let endpoint = "http://127.0.0.1:1";
+    for unsigned in [true, false] {
+        let (_, http, proxy, dir) =
+            build_proxy_stack_with_opts(endpoint, tempfile::tempdir().unwrap(), |c| {
+                c.passthrough_unsigned_payload = unsigned
+            })
+            .await;
+        let result = http
+            .post(format!("{proxy}/{TEST_BUCKET}?delete"))
+            .body("<Delete><Object><Key>script_bundle/a.js</Key></Object></Delete>")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 502);
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".pending-delete-")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn delete_objects_validates_sha512_before_dispatch() {
+    use sha2::{Digest, Sha512};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let body = "<Delete><Object><Key>a</Key></Object><Quiet>tr&#117;e</Quiet></Delete>";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move |headers: http::HeaderMap| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert!(headers.contains_key("content-md5"));
+            assert!(!headers.contains_key("x-amz-checksum-sha512"));
+            "<DeleteResult/>"
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_, http, proxy, _dir) = build_proxy_stack(&endpoint).await;
+    for (input, status) in [("wrong", 400), (body, 200)] {
+        let response = http
+            .post(format!("{proxy}/{TEST_BUCKET}?delete"))
+            .header("x-amz-sdk-checksum-algorithm", "SHA512")
+            .header(
+                "x-amz-checksum-sha512",
+                aws_smithy_types::base64::encode(Sha512::digest(input)),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(status == 200));
     }
 }

@@ -2,7 +2,7 @@
 //! poison marker, these must survive ordinary fills, purges and restarts.
 use super::{key::CacheKey, perms::open_std_file_secure};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -14,6 +14,10 @@ pub struct PendingDeletes {
     root: PathBuf,
     // Overlapping requests must each finish before a key becomes cacheable.
     counts: Mutex<HashMap<String, usize>>,
+}
+
+pub(crate) fn object_dir(root: &Path, hash: &str) -> PathBuf {
+    root.join("objects").join(&hash[..2]).join(&hash[2..4])
 }
 
 pub(crate) struct Batch {
@@ -87,9 +91,28 @@ impl PendingDeletes {
     // Called only after a definitive response and a successful purge of
     // every key. An unresolved batch stays fenced until offline reconciliation.
     pub(crate) async fn finish(&self, batch: Batch) -> io::Result<()> {
-        tokio::fs::remove_file(batch.path).await?;
+        // Order all object unlinks before the durable marker removal. Sync
+        // even on a purge miss: an earlier attempt may have unlinked the
+        // files without syncing. Never-used keys need no directory created.
+        let root = self.root.clone();
+        let hashes = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let mut synced = HashSet::new();
+            for hash in &batch.hashes {
+                if synced.insert(&hash[..4]) {
+                    match std::fs::File::open(object_dir(&root, hash)) {
+                        Ok(dir) => dir.sync_all()?,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            std::fs::remove_file(batch.path)?;
+            std::fs::File::open(root)?.sync_all()?;
+            Ok(batch.hashes)
+        })
+        .await??;
         let mut counts = self.counts.lock().unwrap();
-        for hash in batch.hashes {
+        for hash in hashes {
             let count = counts.get_mut(&hash).expect("registered batch");
             *count -= 1;
             if *count == 0 {
@@ -97,5 +120,24 @@ impl PendingDeletes {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn failed_object_directory_sync_keeps_batch_across_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("tmp")).unwrap();
+        let key = CacheKey::new("b", "k");
+        let pending = PendingDeletes::load(root).await.unwrap();
+        let batch = pending.begin(std::slice::from_ref(&key)).await.unwrap();
+        // Force an error opening the parent of the purged files.
+        std::fs::write(root.join("objects"), b"not a directory").unwrap();
+        assert!(pending.finish(batch).await.is_err());
+        assert!(pending.contains(&key));
+        assert!(PendingDeletes::load(root).await.unwrap().contains(&key));
     }
 }

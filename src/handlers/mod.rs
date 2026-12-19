@@ -272,18 +272,11 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
 
     // Handle unsupported S3 operations by proxying to the backend.
     // (Non-S3 methods like PATCH/TRACE/CONNECT are already rejected above.)
-    if let S3Operation::Unsupported {
-        ref method,
-        ref path,
-    } = parsed.operation
-    {
-        tracing::warn!(
-            request_id = %parsed.request_id,
-            method = %method,
-            path = %path,
-            "unsupported operation, attempting passthrough to backend"
-        );
-
+    if matches!(parsed.operation, S3Operation::Unsupported { .. }) {
+        let names = crate::s3::parse::parse_query(parts.uri.query().unwrap_or_default());
+        tracing::warn!(request_id=%parsed.request_id,method=%parts.method,bucket=%state.frontend_bucket,
+            query_names=?names.keys().collect::<Vec<_>>(),copy_source=parts.headers.contains_key("x-amz-copy-source"),
+            "unsupported operation, attempting passthrough to backend");
         let response = route_to_passthrough(&state, &parts, body, &parsed.request_id).await;
         record_metrics(op_name, &response, start);
         return response;
@@ -541,15 +534,6 @@ async fn route_to_passthrough<B: Backend, C: CacheStore>(
     body: Body,
     request_id: &str,
 ) -> Response<Body> {
-    // Only the native bucket-level handler may send a multi-delete. Do not
-    // rely on an upstream server interpreting extra slashes like we do.
-    if parts.method == http::Method::POST
-        && crate::s3::parse::parse_query(parts.uri.query().unwrap_or_default())
-            .contains_key("delete")
-    {
-        return S3Error::invalid_request("DeleteObjects requires a bucket path", request_id)
-            .to_response();
-    }
     let raw_path = parts.uri.path();
     let rewritten = rewrite_bucket_in_path(raw_path, &state.frontend_bucket, &state.backend_bucket);
     let query = parts.uri.query();

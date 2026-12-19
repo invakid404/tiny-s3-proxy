@@ -86,6 +86,30 @@ fn collect_connection_nominated(headers: &http::HeaderMap) -> Vec<String> {
     nominated
 }
 
+// Internal transport evidence, never inferred from an upstream HTTP code.
+#[derive(Clone, Copy)]
+pub(super) enum Delivery {
+    Response(u16),
+    NotSent,
+}
+
+fn source_bucket(headers: &http::HeaderMap) -> Option<String> {
+    let source = headers.get("x-amz-copy-source")?.to_str().ok()?;
+    let decoded = percent_encoding::percent_decode_str(source)
+        .decode_utf8()
+        .ok()?;
+    let (bucket, _) = decoded
+        .strip_prefix('/')
+        .unwrap_or(&decoded)
+        .split_once('/')?;
+    (!bucket.is_empty()
+        && bucket.len() <= 63
+        && bucket
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_')))
+    .then(|| bucket.to_owned())
+}
+
 /// Handle an unsupported S3 operation by proxying the raw HTTP request
 /// to the backend, re-signing it with the backend credentials.
 ///
@@ -108,7 +132,7 @@ pub async fn handle_passthrough<B: Backend, C: CacheStore>(
     body: Body,
     request_id: &str,
 ) -> Response<Body> {
-    handle_passthrough_with_clock(
+    let response = handle_passthrough_with_clock(
         state,
         method,
         path,
@@ -118,7 +142,57 @@ pub async fn handle_passthrough<B: Backend, C: CacheStore>(
         request_id,
         SystemTime::now,
     )
-    .await
+    .await;
+    let names = crate::s3::parse::parse_query(query.unwrap_or_default());
+    let mut query_names: Vec<_> = names.keys().collect();
+    query_names.sort_unstable();
+    let copy_source = original_headers.contains_key("x-amz-copy-source");
+    let operation = match (method, copy_source) {
+        ("PUT", true) if names.contains_key("uploadId") || names.contains_key("partNumber") => {
+            "UploadPartCopy"
+        }
+        ("PUT", true) => "CopyObject",
+        ("POST", _) if names.contains_key("delete") => "DeleteObjects",
+        _ => "Passthrough",
+    };
+    let status = response.status().as_u16();
+    if let Some(Delivery::Response(backend_status)) = response.extensions().get::<Delivery>() {
+        if *backend_status >= 400 {
+            tracing::warn!(
+                request_id,
+                method,
+                operation,
+                ?query_names,
+                copy_source,
+                backend_status = *backend_status,
+                "passthrough error response"
+            );
+        } else {
+            tracing::info!(
+                request_id,
+                method,
+                operation,
+                ?query_names,
+                copy_source,
+                backend_status = *backend_status,
+                "passthrough response"
+            );
+        }
+    } else {
+        let source_bucket = source_bucket(original_headers);
+        tracing::warn!(
+            request_id,
+            method,
+            operation,
+            ?query_names,
+            copy_source,
+            ?source_bucket,
+            status,
+            backend_status = "none",
+            "passthrough refused or failed before response"
+        );
+    }
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,6 +228,16 @@ where
     {
         return S3Error::access_denied(request_id).to_response();
     }
+    // Keyed and extra-slash forms must not bypass native invalidation.
+    if method == "POST"
+        && path[1..]
+            .split_once('/')
+            .is_some_and(|(_, key)| !key.is_empty())
+        && crate::s3::parse::parse_query(query.unwrap_or_default()).contains_key("delete")
+    {
+        return S3Error::invalid_request("DeleteObjects requires a bucket path", request_id)
+            .to_response();
+    }
     // 1. Build the upstream URL.
     // When backend_use_path_style is false, rewrite to virtual-hosted-style:
     //   https://bucket.endpoint/key  instead of  https://endpoint/bucket/key
@@ -182,13 +266,6 @@ where
             _ => format!("{backend_endpoint}{path}"),
         }
     };
-
-    tracing::info!(
-        request_id = %request_id,
-        method = %method,
-        path = %path,
-        "passthrough: proxying unsupported operation to backend"
-    );
 
     // 2. Determine retry strategy BEFORE reading the body so we know whether
     //    to buffer (needed for retries) or stream (avoids buffering large uploads).
@@ -417,6 +494,7 @@ where
                     break;
                 }
                 Err(e) => {
+                    let e = e.without_url();
                     if attempt < max_attempts {
                         let delay = base_backoff_ms
                             .saturating_mul(2u64.saturating_pow(attempt - 1))
@@ -450,8 +528,12 @@ where
                         operation: "passthrough".into(),
                     }
                 };
-                let s3err = S3Error::from_proxy_error(&proxy_err, request_id, None);
-                return s3err.to_response();
+                let mut response =
+                    S3Error::from_proxy_error(&proxy_err, request_id, None).to_response();
+                if e.is_connect() && !e.is_timeout() {
+                    response.extensions_mut().insert(Delivery::NotSent);
+                }
+                return response;
             }
         }
     } else {
@@ -571,6 +653,7 @@ where
         match req_builder.send().await {
             Ok(r) => r,
             Err(e) => {
+                let e = e.without_url();
                 tracing::error!(error = %e, "passthrough: streaming upstream request failed");
                 if has_length_limit_error(&e) {
                     let s3err = S3Error::entity_too_large(
@@ -589,8 +672,12 @@ where
                         operation: "passthrough".into(),
                     }
                 };
-                let s3err = S3Error::from_proxy_error(&proxy_err, request_id, None);
-                return s3err.to_response();
+                let mut response =
+                    S3Error::from_proxy_error(&proxy_err, request_id, None).to_response();
+                if e.is_connect() && !e.is_timeout() {
+                    response.extensions_mut().insert(Delivery::NotSent);
+                }
+                return response;
             }
         }
     };
@@ -603,7 +690,9 @@ where
     let body_stream = upstream_resp.bytes_stream();
     let axum_body = Body::from_stream(body_stream);
 
-    let mut response = Response::builder().status(status.as_u16());
+    let mut response = Response::builder()
+        .status(status.as_u16())
+        .extension(Delivery::Response(status.as_u16()));
 
     // Copy upstream response headers, stripping hop-by-hop headers that
     // pertain to the proxy-to-backend connection, not the client connection.
@@ -781,6 +870,57 @@ mod tests {
             http_client: reqwest::Client::new(),
             config: Arc::new(config),
         })
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn logs_copy_refusals_and_backend_status_without_keys_or_query_values() {
+        use crate::handlers::handle_s3_request;
+        use axum::extract::State;
+        let mock = MockUpstream::new(409);
+        let state = build_passthrough_state(test_config_for_passthrough(
+            &start_mock_upstream(mock.clone()).await,
+        ));
+        for query in ["", "?partNumber=3&uploadId=opaque-upload-value"] {
+            let req = http::Request::put(format!("/test-frontend/destination-private{query}"))
+                .header(
+                    "x-amz-copy-source",
+                    "%2Fsource-bucket%2Fsource-private?versionId=private-version",
+                )
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                handle_s3_request(State(state.clone()), req).await.status(),
+                403
+            );
+        }
+        assert_eq!(mock.received_count.load(Ordering::SeqCst), 0);
+        let req =
+            http::Request::get("/test-frontend/destination-private?acl&versionId=private-version")
+                .body(Body::empty())
+                .unwrap();
+        assert_eq!(handle_s3_request(State(state), req).await.status(), 409);
+        for field in [
+            "CopyObject",
+            "UploadPartCopy",
+            "source-bucket",
+            "copy_source=true",
+            "partNumber",
+            "uploadId",
+            "acl",
+            "versionId",
+            "backend_status=409",
+        ] {
+            assert!(logs_contain(field), "missing {field}");
+        }
+        for secret in [
+            "destination-private",
+            "source-private",
+            "private-version",
+            "opaque-upload-value",
+        ] {
+            assert!(!logs_contain(secret));
+        }
     }
 
     // ---- URL construction (path-style) ----

@@ -23,7 +23,7 @@ pub(super) async fn handle<B: Backend + 'static, C: CacheStore + 'static>(
         Ok(b) => b,
         Err(e) => return S3Error::from_body_error(&e, &id).to_response(),
     };
-    let Some(keys) = parse_keys(&bytes) else {
+    let Some(batch) = parse_delete(&bytes, false) else {
         return S3Error::malformed_xml("Expected Delete with 1 to 1000 Objects", &id).to_response();
     };
     // Validate supplied digests before replacing them. Only forward headers
@@ -33,6 +33,9 @@ pub(super) async fn handle<B: Backend + 'static, C: CacheStore + 'static>(
     for (name, value) in headers {
         let expected = match name.as_str() {
             "content-md5" => md5.clone(),
+            "x-amz-checksum-sha512" => {
+                aws_smithy_types::base64::encode(sha2::Sha512::digest(&bytes))
+            }
             "x-amz-mfa"
             | "x-amz-request-payer"
             | "x-amz-expected-bucket-owner"
@@ -60,21 +63,22 @@ pub(super) async fn handle<B: Backend + 'static, C: CacheStore + 'static>(
     // Own the send and cleanup together so client disconnects cannot cancel
     // invalidation after a possibly committed write. Never replay this POST.
     let task_id = id.clone();
-    tokio::spawn(send_and_invalidate(state, keys, upstream, bytes, task_id))
+    tokio::spawn(send_and_invalidate(state, batch, upstream, bytes, task_id))
         .await
         .unwrap_or_else(|_| S3Error::internal_error("DeleteObjects failed", &id).to_response())
 }
 
 async fn send_and_invalidate<B: Backend, C: CacheStore>(
     state: Arc<AppState<B, C>>,
-    keys: Vec<String>,
+    batch: DeleteXml,
     upstream: HeaderMap,
     bytes: bytes::Bytes,
     task_id: String,
 ) -> Response<Body> {
-    let keys: Vec<_> = keys
-        .into_iter()
-        .map(|k| CacheKey::new(&*state.backend_bucket, k))
+    let keys: Vec<_> = batch
+        .objects
+        .iter()
+        .map(|(key, _)| CacheKey::new(&*state.backend_bucket, key))
         .collect();
     let pending = if let Some(store) = state.cache.pending_deletes() {
         match store.begin(&keys).await {
@@ -126,13 +130,18 @@ async fn send_and_invalidate<B: Backend, C: CacheStore>(
         )
         .to_response();
     };
-    if let Some((store, batch)) = pending {
+    if let Some((store, fence)) = pending {
         // An explicit rejection did not execute the delete. Treat timeout
         // and client-disconnect statuses conservatively, even on a clean EOF.
         let rejected =
             parts.status.is_client_error() && !matches!(parts.status.as_u16(), 408 | 499);
-        if purged && (rejected || (parts.status == 200 && complete_result(&bytes))) {
-            if let Err(e) = store.finish(batch).await {
+        let unsent = matches!(
+            parts.extensions.get::<passthrough::Delivery>(),
+            Some(passthrough::Delivery::NotSent)
+        );
+        if purged && (unsent || rejected || (parts.status == 200 && batch.complete_result(&bytes)))
+        {
+            if let Err(e) = store.finish(fence).await {
                 tracing::error!(error=%e,"could not release batch delete fence");
             }
         } else {
@@ -142,46 +151,51 @@ async fn send_and_invalidate<B: Backend, C: CacheStore>(
     Response::from_parts(parts, Body::from(bytes))
 }
 
-// Quiet success may be an empty element. Require a single closed result,
-// including when the transport itself reported a clean EOF.
-fn complete_result(bytes: &[u8]) -> bool {
-    use quick_xml::{Reader, events::Event};
-    let Ok(xml) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().expand_empty_elements = true;
-    let mut depth = 0;
-    let mut seen = false;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                if depth == 0 {
-                    if seen || e.name().as_ref() != "DeleteResult" {
-                        return false;
-                    }
-                    seen = true;
-                }
-                depth += 1;
-            }
-            Ok(Event::End(_)) if depth > 0 => depth -= 1,
-            Ok(Event::Eof) => return seen && depth == 0,
-            Ok(Event::Decl(_)) if !seen => (),
-            Ok(Event::Comment(_)) => (),
-            Ok(Event::Text(t)) if depth > 0 || t.as_ref().trim().is_empty() => (),
-            Ok(Event::GeneralRef(_) | Event::CData(_)) if depth > 0 => (),
-            _ => return false,
+#[derive(Default)]
+struct DeleteXml {
+    objects: Vec<(String, Option<String>)>,
+    quiet: bool,
+}
+
+impl DeleteXml {
+    fn complete_result(&self, bytes: &[u8]) -> bool {
+        let Some(result) = parse_delete(bytes, true) else {
+            return false;
+        };
+        if self.quiet {
+            return true;
         }
+        // Match explicit versions first. Unversioned deletes may receive
+        // generated version IDs. Count duplicates independently.
+        let mut reported = result.objects;
+        for (key, version) in self
+            .objects
+            .iter()
+            .filter(|(_, v)| v.is_some())
+            .chain(self.objects.iter().filter(|(_, v)| v.is_none()))
+        {
+            let Some(index) = reported
+                .iter()
+                .position(|(k, v)| k == key && (version.is_none() || version == v))
+            else {
+                return false;
+            };
+            reported.swap_remove(index);
+        }
+        true
     }
 }
 
 // Preserve key whitespace. Entities are separate events in quick-xml, so a
 // single key may span many text, reference and CDATA events.
-fn parse_keys(bytes: &[u8]) -> Option<Vec<String>> {
+fn parse_delete(bytes: &[u8], result: bool) -> Option<DeleteXml> {
     use quick_xml::{Reader, events::Event};
     let mut reader = Reader::from_str(std::str::from_utf8(bytes).ok()?);
-    let mut keys = Vec::new();
-    let mut stack = Vec::new();
+    reader.config_mut().expand_empty_elements = true;
+    let root_name = if result { "DeleteResult" } else { "Delete" };
+    let mut parsed = DeleteXml::default();
+    let mut version = None;
+    let mut stack: Vec<String> = Vec::new();
     let mut declaration = false;
     let mut fields = std::collections::HashSet::new();
     let mut root = false;
@@ -189,52 +203,107 @@ fn parse_keys(bytes: &[u8]) -> Option<Vec<String>> {
     let mut key = None;
     let mut text = String::new();
     loop {
+        let leaf = if result {
+            !stack.is_empty()
+        } else {
+            stack.len() == 3 || stack.last().is_some_and(|s| s == "Quiet")
+        };
         match reader.read_event().ok()? {
             Event::Start(e) => {
                 let name = e.name().as_ref().to_owned();
                 for attr in e.attributes() {
                     let a = attr.ok()?;
-                    if name != "Delete" || a.key.as_ref() != "xmlns" {
+                    if !result && (name != root_name || a.key.as_ref() != "xmlns") {
                         return None;
                     }
                     quick_xml::escape::unescape(a.value.as_ref()).ok()?;
                 }
+                // Backend extensions may have additional fields and attributes.
+                // Only direct Deleted/Error records count toward coverage.
+                if result && !stack.is_empty() {
+                    // Discard formatting whitespace outside the field. Key
+                    // and version values themselves must be character data.
+                    if stack.len() >= 64
+                        || (stack.len() == 3 && matches!(stack[2].as_str(), "Key" | "VersionId"))
+                    {
+                        return None;
+                    }
+                    text.clear();
+                    if stack.len() == 1 {
+                        fields.clear();
+                    }
+                    if stack.len() == 2
+                        && matches!(name.as_str(), "Key" | "VersionId")
+                        && !fields.insert(name.clone())
+                    {
+                        return None;
+                    }
+                    stack.push(name);
+                    continue;
+                }
                 match (stack.last().map(String::as_str), name.as_str()) {
-                    (None, "Delete") if !root => root = true,
-                    (Some("Delete"), "Object") if keys.len() < 1000 => {
-                        key = None;
+                    (None, n) if !root && n == root_name => root = true,
+                    (Some("Delete"), "Object") if parsed.objects.len() < 1000 => {
                         fields.clear();
                     }
                     (Some("Delete"), "Quiet") if !quiet => quiet = true,
-                    (Some("Object"), "Key") if key.is_none() => (),
-                    (Some("Object"), "VersionId" | "ETag" | "Size" | "LastModifiedTime")
-                        if fields.insert(name.clone()) => {}
+                    (
+                        Some("Object"),
+                        "Key" | "VersionId" | "ETag" | "Size" | "LastModifiedTime",
+                    ) if fields.insert(name.clone()) => {}
                     _ => return None,
                 }
                 stack.push(name);
             }
             Event::Text(t) => {
                 let value = t.xml10_content();
-                if stack.len() == 3 || stack.last().is_some_and(|s| s == "Quiet") {
+                if leaf {
                     text.push_str(&value)
                 } else if !value.trim().is_empty() {
                     return None;
                 }
             }
-            Event::CData(t) if stack.len() == 3 => text.push_str(&t.xml10_content()),
-            Event::GeneralRef(r) if stack.len() == 3 => {
+            Event::CData(t) if leaf => text.push_str(&t.xml10_content()),
+            Event::GeneralRef(r) if leaf => {
                 if let Some(ch) = r.resolve_char_ref().ok()? {
                     text.push(ch)
                 } else {
-                    text.push_str(quick_xml::escape::resolve_predefined_entity(r.as_ref())?)
+                    text.push_str(quick_xml::escape::resolve_xml_entity(r.as_ref())?)
                 }
             }
             Event::End(_) => {
-                match stack.pop()?.as_str() {
+                let name = stack.pop()?;
+                if result {
+                    match (stack.len(), name.as_str()) {
+                        (2, "Key") => key = Some(std::mem::take(&mut text)),
+                        (2, "VersionId") => version = Some(std::mem::take(&mut text)),
+                        (1, "Deleted" | "Error") => {
+                            if let Some(k) = key.take() {
+                                parsed.objects.push((k, version.take()));
+                            }
+                        }
+                        _ => (),
+                    }
+                    if stack.len() == 1 {
+                        key = None;
+                        version = None;
+                    }
+                    text.clear();
+                    continue;
+                }
+                match name.as_str() {
                     "Key" if text.is_empty() || text.len() > 1024 => return None,
                     "Key" => key = Some(std::mem::take(&mut text)),
-                    "Object" => keys.push(key.take()?),
-                    "Quiet" if !matches!(text.trim(), "true" | "false" | "1" | "0") => return None,
+                    "VersionId" if text.is_empty() => return None,
+                    "VersionId" => version = Some(std::mem::take(&mut text)),
+                    "Object" => parsed.objects.push((key.take()?, version.take())),
+                    "Quiet" => {
+                        parsed.quiet = match text.trim() {
+                            "true" | "1" => true,
+                            "false" | "0" => false,
+                            _ => return None,
+                        }
+                    }
                     _ => (),
                 }
                 text.clear();
@@ -251,7 +320,10 @@ fn parse_keys(bytes: &[u8]) -> Option<Vec<String>> {
                 }
             }
             Event::Comment(_) => (),
-            Event::Eof => return (stack.is_empty() && !keys.is_empty()).then_some(keys),
+            Event::Eof => {
+                return (root && stack.is_empty() && (result || !parsed.objects.is_empty()))
+                    .then_some(parsed);
+            }
             _ => return None,
         }
     }
@@ -263,6 +335,49 @@ mod tests {
     use crate::handlers::{handle_s3_request, test_utils::*};
     use axum::extract::State;
     use http::Request;
+
+    fn parse_keys(bytes: &[u8]) -> Option<Vec<String>> {
+        Some(
+            parse_delete(bytes, false)?
+                .objects
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn quiet_and_verbose_completion() {
+        let object = "<Object><Key>a&amp;b</Key><VersionId>v1</VersionId></Object>";
+        let parse = |quiet: &str| {
+            parse_delete(
+                format!("<Delete>{object}<Quiet>{quiet}</Quiet></Delete>").as_bytes(),
+                false,
+            )
+        };
+        for quiet in ["tr&#117;e", "<![CDATA[true]]>"] {
+            let request = parse(quiet).unwrap();
+            assert!(request.complete_result(b"<DeleteResult/>"));
+            assert!(request.complete_result(
+                br#"<DeleteResult extra="ok"><Other>future</Other></DeleteResult>"#
+            ));
+            assert!(
+                !request.complete_result(
+                    b"<DeleteResult><Error><Key>&foo;</Key></Error></DeleteResult>"
+                )
+            );
+        }
+        assert!(parse("<![CDATA[maybe]]>").is_none());
+        let request = parse("fa&#108;se").unwrap();
+        assert!(!request.complete_result(b"<DeleteResult/>"));
+        assert!(request.complete_result(b"<DeleteResult>\n<Deleted>\n<Key>a&amp;b</Key>\n<VersionId>v1</VersionId></Deleted></DeleteResult>"));
+        for (version, expected) in [("v1", true), ("v2", false)] {
+            let response = format!(
+                "<DeleteResult><Error><Key>a&#38;b</Key><VersionId>{version}</VersionId><Message>&quot;&apos;&lt;&gt;&amp;</Message></Error></DeleteResult>"
+            );
+            assert_eq!(request.complete_result(response.as_bytes()), expected);
+        }
+    }
 
     const XML: &str = "<Delete><Object><Key> a&amp;&#x3C;&#13;雪<![CDATA[+]]> </Key></Object><Object><Key>b</Key></Object></Delete>";
     #[test]
@@ -282,6 +397,7 @@ mod tests {
         );
         for invalid in [
             "<Delete/>",
+            "<Delete><Object><Key>x</Key><VersionId/></Object></Delete>",
             "<Delete><Object><Key>oops</Key></Object>",
             "<Delete><Object><Key>&bogus;</Key></Object></Delete>",
             "<Delete><Object><Key>a</Key><Key>b</Key></Object></Delete>",
