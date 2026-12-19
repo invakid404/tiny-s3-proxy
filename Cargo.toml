@@ -50,6 +50,7 @@ tokio-util = { version = "=0.7.20", features = ["io"] }
 typed-builder = "=0.23.2"
 tracing = "=0.1.45"
 tracing-subscriber = { version = "=0.3.24", features = ["env-filter", "json"] }
+xmlparser = "=0.13.6"
 zeroize = "=1.9.2"
 
 [dev-dependencies]

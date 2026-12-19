@@ -1,4 +1,5 @@
 pub mod aws_chunked;
+mod copy;
 pub mod delete;
 mod delete_objects;
 pub mod get;
@@ -133,6 +134,101 @@ pub struct AppState<B: Backend, C: CacheStore> {
     pub http_client: reqwest::Client,
 }
 
+// Use one authority for all operations. HTTP/2 may supply only :authority;
+// materialize that as Host so verification and routing see the same value.
+fn frontend_uri(
+    req: &mut Request<()>,
+    bucket: &str,
+    suffix: Option<&str>,
+) -> Result<Option<http::Uri>, ()> {
+    let authority = req.uri().authority().cloned();
+    let headers = req.headers_mut();
+    if headers.get_all("host").iter().count() > 1 {
+        return Err(());
+    }
+    let host = match headers.get("host") {
+        Some(value) => {
+            let host = value
+                .to_str()
+                .map_err(|_| ())?
+                .parse::<http::uri::Authority>()
+                .map_err(|_| ())?;
+            if authority.as_ref().is_some_and(|a| a != &host) {
+                return Err(());
+            }
+            host
+        }
+        None => {
+            let Some(host) = authority else {
+                return Ok(None);
+            };
+            headers.insert("host", host.as_str().parse().map_err(|_| ())?);
+            host
+        }
+    };
+    if host.as_str().contains('@') {
+        return Err(());
+    }
+    // Authority::host includes IPv6 brackets but discards even malformed ports.
+    let tail = host.as_str().strip_prefix(host.host()).ok_or(())?;
+    if !tail.is_empty() {
+        let port = tail.strip_prefix(':').ok_or(())?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return Err(());
+        }
+    }
+    let Some(suffix) = suffix else {
+        return Ok(None);
+    };
+    if !host
+        .host()
+        .eq_ignore_ascii_case(&format!("{bucket}.{suffix}"))
+    {
+        return Ok(None);
+    }
+    let path = req.uri().path_and_query().ok_or(())?.as_str();
+    if !path.starts_with('/') {
+        return Err(());
+    }
+    format!("/{bucket}{path}").parse().map(Some).map_err(|_| ())
+}
+
+#[cfg(test)]
+#[test]
+fn frontend_host_routing_is_explicit() {
+    let mut req = Request::get("/?list-type=2")
+        .header("host", "bucket.proxy.test:8080")
+        .body(())
+        .unwrap();
+    for suffix in [None, Some("internal")] {
+        assert_eq!(frontend_uri(&mut req, "bucket", suffix), Ok(None));
+    }
+    assert_eq!(
+        frontend_uri(&mut req, "bucket", Some("proxy.test"))
+            .unwrap()
+            .unwrap(),
+        "/bucket/?list-type=2"
+    );
+    assert_eq!(req.uri(), "/?list-type=2");
+}
+
+#[test]
+fn frontend_host_validates_explicit_ports() {
+    for host in ["bucket.proxy.test", "[::1]"] {
+        for port in ["", ":0", ":65535", ":", ":bogus", ":+1", ":65536"] {
+            let mut req = Request::get("/")
+                .header("host", format!("{host}{port}"))
+                .body(())
+                .unwrap();
+            assert_eq!(
+                frontend_uri(&mut req, "bucket", Some("proxy.test")).is_ok(),
+                matches!(port, "" | ":0" | ":65535"),
+                "{host}{port}"
+            );
+        }
+    }
+}
+
 /// Main S3 request handler. All S3 API calls go through this function.
 pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
     State(state): State<Arc<AppState<B, C>>>,
@@ -144,9 +240,24 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
     // Split request into parts and body so we can parse headers/URI
     // without consuming the body (needed for PUT/POST handlers).
     let (parts, body) = req.into_parts();
-    let parse_req = Request::from_parts(parts, ());
-    let parsed = parse_request(&parse_req);
-    let (parts, _) = parse_req.into_parts();
+    let mut parse_req = Request::from_parts(parts, ());
+    let routed = match frontend_uri(
+        &mut parse_req,
+        &state.frontend_bucket,
+        state.config.frontend_virtual_host_suffix.as_deref(),
+    ) {
+        Ok(uri) => uri,
+        Err(()) => {
+            let response = S3Error::access_denied(&crate::request_id::generate()).to_response();
+            record_metrics("Unsupported", &response, start);
+            return response;
+        }
+    };
+    let parsed = match &routed {
+        Some(uri) => crate::s3::parse::parse_at_path(&parse_req, uri.path()),
+        None => parse_request(&parse_req),
+    };
+    let (mut parts, _) = parse_req.into_parts();
     // `body` may need to be replaced after we buffer it for strict
     // payload-hash verification; rebind as mut for that branch.
     let mut body = body;
@@ -218,6 +329,12 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
         None
     };
 
+    // Keep the original URI for the signature check above. From here on,
+    // typed handlers and passthrough use the same path-style destination.
+    if let Some(uri) = routed {
+        parts.uri = uri;
+    }
+
     // Check bucket is allowed (must match frontend_bucket).
     // For Unsupported operations, extract the bucket from the raw path.
     let op_bucket = match &parsed.operation {
@@ -251,6 +368,11 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
         let mut limit = state.config.max_request_body_bytes as usize;
         if matches!(parsed.operation, S3Operation::DeleteObjects { .. }) {
             limit = limit.min(delete_objects::MAX_BODY);
+        } else if matches!(
+            parsed.operation,
+            S3Operation::CopyObject { .. } | S3Operation::UploadPartCopy { .. }
+        ) {
+            limit = 0;
         }
         match axum::body::to_bytes(body, limit).await {
             Ok(bytes) => {
@@ -296,6 +418,33 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
                 route_to_passthrough(&state, &parts, body, &parsed.request_id).await
             } else {
                 head::handle_head(&state, &parsed, key).await
+            }
+        }
+        S3Operation::CopyObject { key, .. } | S3Operation::UploadPartCopy { key, .. } => {
+            // A signed ordinary PUT cannot authorize a copy by adding an
+            // unsigned source header after the signature was computed.
+            if verified.as_ref().is_some_and(|v| {
+                !v.signed_headers
+                    .iter()
+                    .any(|name| name == "x-amz-copy-source")
+            }) {
+                S3Error::access_denied(&parsed.request_id).to_response()
+            } else if let Err(e) = enforce_signed_streaming_decode_route(
+                verified.as_ref(),
+                WriteBodyRoute::Typed,
+                &parsed.request_id,
+            ) {
+                e.to_response()
+            } else {
+                copy::handle(
+                    state.clone(),
+                    parts,
+                    body,
+                    key,
+                    op_name,
+                    parsed.request_id.clone(),
+                )
+                .await
             }
         }
         S3Operation::PutObject { key, .. } => {
@@ -1607,6 +1756,7 @@ pub mod test_utils {
             s3_listen_addr: "0.0.0.0:8080".to_string(),
             admin_listen_addr: "0.0.0.0:9090".to_string(),
             frontend_bucket: "test-frontend".to_string(),
+            frontend_virtual_host_suffix: None,
             auth_mode: AuthMode::TrustedInternal,
             allowed_frontend_keys: vec![],
             backend_endpoint: "http://127.0.0.1:1".to_string(),

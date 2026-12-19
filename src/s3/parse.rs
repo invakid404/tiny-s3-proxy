@@ -102,8 +102,11 @@ fn header_str_combined<B>(req: &Request<B>, name: &str) -> Option<String> {
 
 /// Parse an inbound HTTP request into a classified S3 operation.
 pub fn parse_request<B>(req: &Request<B>) -> ParsedRequest {
+    parse_at_path(req, req.uri().path())
+}
+
+pub(crate) fn parse_at_path<B>(req: &Request<B>, path: &str) -> ParsedRequest {
     let method = req.method().as_str();
-    let path = req.uri().path();
     let query_str = req.uri().query().unwrap_or("");
     let query = parse_query(query_str);
 
@@ -157,9 +160,9 @@ pub fn parse_request<B>(req: &Request<B>) -> ParsedRequest {
                             && !query.contains_key("uploads") =>
                     {
                         if req.headers().contains_key("x-amz-copy-source") {
-                            S3Operation::Unsupported {
-                                method: method.to_string(),
-                                path: path.to_string(),
+                            S3Operation::UploadPartCopy {
+                                bucket: bucket.into(),
+                                key,
                             }
                         } else {
                             let part_number = query
@@ -228,9 +231,9 @@ pub fn parse_request<B>(req: &Request<B>) -> ParsedRequest {
                     },
                     "PUT" => {
                         if req.headers().contains_key("x-amz-copy-source") {
-                            S3Operation::Unsupported {
-                                method: method.to_string(),
-                                path: path.to_string(),
+                            S3Operation::CopyObject {
+                                bucket: bucket.into(),
+                                key,
                             }
                         } else {
                             S3Operation::PutObject {
@@ -772,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn test_put_with_copy_source_is_unsupported() {
+    fn test_put_with_copy_source_is_copy_object() {
         let req = http::Request::builder()
             .method("PUT")
             .uri("/mybucket/dest-key")
@@ -780,7 +783,7 @@ mod tests {
             .body(())
             .unwrap();
         let parsed = parse_request(&req);
-        assert!(matches!(parsed.operation, S3Operation::Unsupported { .. }));
+        assert!(matches!(parsed.operation, S3Operation::CopyObject { .. }));
     }
 
     #[test]

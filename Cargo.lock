@@ -3636,6 +3636,7 @@ dependencies = [
  "tracing-subscriber",
  "tracing-test",
  "typed-builder",
+ "xmlparser",
  "zeroize",
 ]
 

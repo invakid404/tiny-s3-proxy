@@ -66,6 +66,7 @@ mod tests {
             s3_listen_addr: "0.0.0.0:8080".to_string(),
             admin_listen_addr: "0.0.0.0:9090".to_string(),
             frontend_bucket: "fb".to_string(),
+            frontend_virtual_host_suffix: None,
             auth_mode,
             allowed_frontend_keys: keys,
             backend_endpoint: "https://example.com".to_string(),
