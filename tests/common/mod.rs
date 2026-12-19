@@ -123,8 +123,13 @@ where
         policy: cache_policy,
         frontend_bucket: Arc::from(config.frontend_bucket.as_str()),
         backend_bucket: Arc::from(config.backend_bucket.as_str()),
+        http_client: reqwest::Client::builder()
+            .read_timeout(std::time::Duration::from_millis(
+                config.upstream_request_timeout_ms,
+            ))
+            .build()
+            .unwrap(),
         config: Arc::new(config),
-        http_client: reqwest::Client::new(),
     });
 
     let app = axum::Router::new()

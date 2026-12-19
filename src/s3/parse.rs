@@ -49,7 +49,7 @@ const S3_SUBRESOURCE_PARAMS: &[&str] = &[
 ];
 
 /// Parse query string into key-value pairs.
-fn parse_query(query: &str) -> HashMap<String, String> {
+pub(crate) fn parse_query(query: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if query.is_empty() {
         return map;

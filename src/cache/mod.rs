@@ -4,6 +4,7 @@ pub mod eviction;
 pub mod key;
 mod layout;
 pub mod metadata;
+pub mod pending;
 pub(crate) mod perms;
 pub mod policy;
 mod scan;
@@ -75,6 +76,11 @@ impl std::fmt::Display for FillId {
 
 /// Trait defining the cache storage interface.
 pub trait CacheStore: Send + Sync {
+    /// Persistent stores fence cache reads and fills across ambiguous deletes.
+    fn pending_deletes(&self) -> Option<&pending::PendingDeletes> {
+        None
+    }
+
     /// Look up a cached entry. Returns None on miss.
     /// Implementations may update hit/miss counters and access-time metadata.
     fn lookup(

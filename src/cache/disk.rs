@@ -237,6 +237,7 @@ impl Drop for CacheDirLock {
 /// Stores cached objects on the filesystem using a two-level directory hash
 /// scheme for even distribution. Writes are atomic (write to tmp, fsync, rename).
 pub struct DiskCache {
+    pending: super::pending::PendingDeletes,
     cache_dir: PathBuf,
     /// Exclusive advisory lock on `<cache_dir>/.lock` enforcing single-owner
     /// access. `Arc` so detached cache-touching tasks (e.g. the
@@ -323,6 +324,12 @@ impl DiskCache {
         let next_fill_id = Self::load_next_fill_id(&cache_dir, &scan).await?;
 
         Ok(Self {
+            pending: super::pending::PendingDeletes::load(&cache_dir)
+                .await
+                .map_err(|e| ProxyError::Cache {
+                    operation: "load pending deletes".into(),
+                    source: e.into(),
+                })?,
             cache_dir,
             _lock: Arc::new(lock),
             stats: Arc::new(scan.stats),
@@ -1636,6 +1643,9 @@ impl DiskCache {
 }
 
 impl CacheStore for DiskCache {
+    fn pending_deletes(&self) -> Option<&super::pending::PendingDeletes> {
+        Some(&self.pending)
+    }
     async fn lookup(&self, key: &CacheKey) -> Result<Option<CacheEntry>, ProxyError> {
         self.lookup_inner(key, true, true).await
     }
@@ -1664,6 +1674,14 @@ impl CacheStore for DiskCache {
         // generation — purge cannot slip between registration and capture.
         let generation = {
             let mut fills = self.active_fills.write().await;
+            // Check inside registration: a subsequent purge must see this
+            // generation or the fill must observe the outstanding fence.
+            if self.pending.contains(key) {
+                return Err(ProxyError::Cache {
+                    operation: "begin fill".into(),
+                    source: "delete unresolved".into(),
+                });
+            }
             let entry = fills.entry(key.clone()).or_insert_with(|| {
                 Arc::new(FillEntry {
                     refcount: std::sync::atomic::AtomicUsize::new(0),
@@ -1950,7 +1968,8 @@ impl DiskCache {
         // The in-memory fence is inserted before we attempt the marker write so
         // a marker-write failure still fails closed for the lifetime of this
         // process instead of serving stale data until restart.
-        if self.is_poisoned_in_memory(key)
+        if self.pending.contains(key)
+            || self.is_poisoned_in_memory(key)
             || check_exists(&poison_path, "check poison marker").await?
         {
             if track_access {
@@ -1964,7 +1983,8 @@ impl DiskCache {
         let meta_guard = meta_lock.lock().await;
 
         // Re-check the poison marker after acquiring meta_lock.
-        if self.is_poisoned_in_memory(key)
+        if self.pending.contains(key)
+            || self.is_poisoned_in_memory(key)
             || check_exists(&poison_path, "recheck poison marker").await?
         {
             drop(meta_guard);
@@ -2198,6 +2218,35 @@ mod tests {
         tokio::fs::write(DiskCache::fill_id_counter_path_for(cache_dir), value)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unresolved_delete_survives_overlap_purge_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = || DiskCache::new(tmp.path().to_owned(), 1_000_000, test_policy());
+        let cache = open().await.unwrap();
+        let key = test_key();
+        let guard = cache.begin_fill(&key).await.unwrap();
+        cache
+            .commit_fill(
+                guard,
+                write_temp_body(tmp.path(), b"old").await,
+                test_meta(3),
+            )
+            .await
+            .unwrap();
+        let keys = std::slice::from_ref(&key);
+        let _lost = cache.pending.begin(keys).await.unwrap();
+        assert!(cache.peek_body(&key).await.unwrap().is_none());
+        drop(cache);
+        let cache = open().await.unwrap();
+        assert!(cache.lookup(&key).await.unwrap().is_none());
+        let later = cache.pending.begin(keys).await.unwrap();
+        cache.purge(&key).await.unwrap();
+        cache.pending.finish(later).await.unwrap();
+        assert!(cache.begin_fill(&key).await.is_err());
+        drop(cache);
+        assert!(open().await.unwrap().begin_fill(&key).await.is_err());
     }
 
     #[tokio::test]

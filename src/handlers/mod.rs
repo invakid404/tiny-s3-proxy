@@ -335,13 +335,21 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
             }
         }
         S3Operation::DeleteObjects { .. } => {
-            delete_objects::handle(
-                state.clone(),
-                &parts.headers,
-                body,
-                parsed.request_id.clone(),
-            )
-            .await
+            if let Err(e) = enforce_signed_streaming_decode_route(
+                verified.as_ref(),
+                WriteBodyRoute::Typed,
+                &parsed.request_id,
+            ) {
+                e.to_response()
+            } else {
+                delete_objects::handle(
+                    state.clone(),
+                    &parts.headers,
+                    body,
+                    parsed.request_id.clone(),
+                )
+                .await
+            }
         }
         S3Operation::DeleteObject { key, .. } => {
             if has_unsupported_write_modifiers(&parsed.extra_amz_headers, &parts.headers) {
@@ -533,6 +541,15 @@ async fn route_to_passthrough<B: Backend, C: CacheStore>(
     body: Body,
     request_id: &str,
 ) -> Response<Body> {
+    // Only the native bucket-level handler may send a multi-delete. Do not
+    // rely on an upstream server interpreting extra slashes like we do.
+    if parts.method == http::Method::POST
+        && crate::s3::parse::parse_query(parts.uri.query().unwrap_or_default())
+            .contains_key("delete")
+    {
+        return S3Error::invalid_request("DeleteObjects requires a bucket path", request_id)
+            .to_response();
+    }
     let raw_path = parts.uri.path();
     let rewritten = rewrite_bucket_in_path(raw_path, &state.frontend_bucket, &state.backend_bucket);
     let query = parts.uri.query();
@@ -622,7 +639,7 @@ fn record_metrics(operation: &'static str, response: &Response<Body>, start: Ins
 }
 
 /// Purge a cache key with one retry, falling back to a poison marker on failure.
-/// Also cancels any in-flight singleflight for the key.
+/// Cancels in-flight singleflight and returns whether purge itself succeeded.
 pub(crate) async fn invalidate_cache_key<C: CacheStore>(
     cache: &Arc<C>,
     singleflight: &Arc<SingleFlight>,
@@ -630,7 +647,8 @@ pub(crate) async fn invalidate_cache_key<C: CacheStore>(
     operation: &str,
     object_key: &str,
     request_id: &str,
-) {
+) -> bool {
+    let mut purged = true;
     if let Err(e) = cache.purge(cache_key).await {
         tracing::warn!(
             request_id = %request_id,
@@ -640,6 +658,7 @@ pub(crate) async fn invalidate_cache_key<C: CacheStore>(
             "cache purge failed, retrying once"
         );
         if let Err(e2) = cache.purge(cache_key).await {
+            purged = false;
             tracing::error!(
                 request_id = %request_id,
                 error = %e2,
@@ -659,6 +678,7 @@ pub(crate) async fn invalidate_cache_key<C: CacheStore>(
         }
     }
     singleflight.cancel(cache_key).await;
+    purged
 }
 
 #[cfg(test)]

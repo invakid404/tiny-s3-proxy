@@ -60,34 +60,119 @@ pub(super) async fn handle<B: Backend + 'static, C: CacheStore + 'static>(
     // Own the send and cleanup together so client disconnects cannot cancel
     // invalidation after a possibly committed write. Never replay this POST.
     let task_id = id.clone();
-    tokio::spawn(async move {
-        let path = format!("/{}/", state.backend_bucket);
-        let response = passthrough::handle_passthrough(
-            &state,
-            "POST",
-            &path,
-            Some("delete="),
-            &upstream,
-            Body::from(bytes),
+    tokio::spawn(send_and_invalidate(state, keys, upstream, bytes, task_id))
+        .await
+        .unwrap_or_else(|_| S3Error::internal_error("DeleteObjects failed", &id).to_response())
+}
+
+async fn send_and_invalidate<B: Backend, C: CacheStore>(
+    state: Arc<AppState<B, C>>,
+    keys: Vec<String>,
+    upstream: HeaderMap,
+    bytes: bytes::Bytes,
+    task_id: String,
+) -> Response<Body> {
+    let keys: Vec<_> = keys
+        .into_iter()
+        .map(|k| CacheKey::new(&*state.backend_bucket, k))
+        .collect();
+    let pending = if let Some(store) = state.cache.pending_deletes() {
+        match store.begin(&keys).await {
+            Ok(batch) => Some((store, batch)),
+            Err(e) => {
+                tracing::error!(error=%e,"cannot fence batch delete");
+                return S3Error::internal_error("Cannot protect cached objects", &task_id)
+                    .to_response();
+            }
+        }
+    } else {
+        None
+    };
+    let path = format!("/{}/", state.backend_bucket);
+    let response = passthrough::handle_passthrough(
+        &state,
+        "POST",
+        &path,
+        Some("delete="),
+        &upstream,
+        Body::from(bytes),
+        &task_id,
+    )
+    .await;
+    // A 200 header alone does not establish that the operation finished.
+    let (parts, body) = response.into_parts();
+    let result = to_bytes(body, 2 * MAX_BODY).await;
+    let mut purged = true;
+    for key in &keys {
+        purged &= invalidate_cache_key(
+            &state.cache,
+            &state.singleflight,
+            key,
+            "DeleteObjects",
+            &key.object_key,
             &task_id,
         )
         .await;
-        for key in keys {
-            let cache_key = CacheKey::new(&*state.backend_bucket, &key);
-            invalidate_cache_key(
-                &state.cache,
-                &state.singleflight,
-                &cache_key,
-                "DeleteObjects",
-                &key,
-                &task_id,
-            )
-            .await;
+    }
+    let Ok(bytes) = result else {
+        tracing::warn!(request_id=%task_id,"incomplete DeleteObjects response; retaining cache fence");
+        return S3Error::from_proxy_error(
+            &crate::error::ProxyError::Backend {
+                operation: "DeleteObjects".into(),
+                source: "Incomplete upstream response".into(),
+            },
+            &task_id,
+            None,
+        )
+        .to_response();
+    };
+    if let Some((store, batch)) = pending {
+        // An explicit rejection did not execute the delete. Treat timeout
+        // and client-disconnect statuses conservatively, even on a clean EOF.
+        let rejected =
+            parts.status.is_client_error() && !matches!(parts.status.as_u16(), 408 | 499);
+        if purged && (rejected || (parts.status == 200 && complete_result(&bytes))) {
+            if let Err(e) = store.finish(batch).await {
+                tracing::error!(error=%e,"could not release batch delete fence");
+            }
+        } else {
+            tracing::warn!(request_id=%task_id,"unresolved DeleteObjects; retaining cache fence");
         }
-        response
-    })
-    .await
-    .unwrap_or_else(|_| S3Error::internal_error("DeleteObjects failed", &id).to_response())
+    }
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+// Quiet success may be an empty element. Require a single closed result,
+// including when the transport itself reported a clean EOF.
+fn complete_result(bytes: &[u8]) -> bool {
+    use quick_xml::{Reader, events::Event};
+    let Ok(xml) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut depth = 0;
+    let mut seen = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if depth == 0 {
+                    if seen || e.name().as_ref() != "DeleteResult" {
+                        return false;
+                    }
+                    seen = true;
+                }
+                depth += 1;
+            }
+            Ok(Event::End(_)) if depth > 0 => depth -= 1,
+            Ok(Event::Eof) => return seen && depth == 0,
+            Ok(Event::Decl(_)) if !seen => (),
+            Ok(Event::Comment(_)) => (),
+            Ok(Event::Text(t)) if depth > 0 || t.as_ref().trim().is_empty() => (),
+            Ok(Event::GeneralRef(_) | Event::CData(_)) if depth > 0 => (),
+            _ => return false,
+        }
+    }
 }
 
 // Preserve key whitespace. Entities are separate events in quick-xml, so a
@@ -97,6 +182,8 @@ fn parse_keys(bytes: &[u8]) -> Option<Vec<String>> {
     let mut reader = Reader::from_str(std::str::from_utf8(bytes).ok()?);
     let mut keys = Vec::new();
     let mut stack = Vec::new();
+    let mut declaration = false;
+    let mut fields = std::collections::HashSet::new();
     let mut root = false;
     let mut quiet = false;
     let mut key = None;
@@ -114,10 +201,14 @@ fn parse_keys(bytes: &[u8]) -> Option<Vec<String>> {
                 }
                 match (stack.last().map(String::as_str), name.as_str()) {
                     (None, "Delete") if !root => root = true,
-                    (Some("Delete"), "Object") if keys.len() < 1000 => key = None,
+                    (Some("Delete"), "Object") if keys.len() < 1000 => {
+                        key = None;
+                        fields.clear();
+                    }
                     (Some("Delete"), "Quiet") if !quiet => quiet = true,
                     (Some("Object"), "Key") if key.is_none() => (),
-                    (Some("Object"), "VersionId" | "ETag" | "Size" | "LastModifiedTime") => (),
+                    (Some("Object"), "VersionId" | "ETag" | "Size" | "LastModifiedTime")
+                        if fields.insert(name.clone()) => {}
                     _ => return None,
                 }
                 stack.push(name);
@@ -148,8 +239,16 @@ fn parse_keys(bytes: &[u8]) -> Option<Vec<String>> {
                 }
                 text.clear();
             }
-            Event::Decl(d) if !root => {
-                d.version().ok()?;
+            Event::Decl(d) if !root && !declaration => {
+                declaration = true;
+                if d.version().ok()? != "1.0"
+                    || d.encoding()
+                        .transpose()
+                        .ok()?
+                        .is_some_and(|enc| !enc.eq_ignore_ascii_case("UTF-8"))
+                {
+                    return None;
+                }
             }
             Event::Comment(_) => (),
             Event::Eof => return (stack.is_empty() && !keys.is_empty()).then_some(keys),
@@ -188,6 +287,28 @@ mod tests {
             "<Delete><Object><Key>a</Key><Key>b</Key></Object></Delete>",
         ] {
             assert!(parse_keys(invalid.as_bytes()).is_none())
+        }
+    }
+    #[test]
+    fn xml_versions_and_key_boundaries() {
+        let objects = "<Object><Key>a%2Fb+</Key><VersionId>1</VersionId></Object><Object><Key>a%2Fb+</Key><VersionId>2</VersionId></Object><Object><Key>a/b+</Key></Object>";
+        assert_eq!(
+            parse_keys(format!("<Delete>{objects}</Delete>").as_bytes()).unwrap(),
+            ["a%2Fb+", "a%2Fb+", "a/b+"]
+        );
+        for decl in [
+            r#"<?xml version="1.1"?>"#,
+            r#"<?xml version="1.0" encoding="ISO-8859-1"?>"#,
+        ] {
+            assert!(parse_keys(format!("{decl}{XML}").as_bytes()).is_none());
+        }
+        assert!(parse_keys(b"<Delete><Object><Key>x</Key><VersionId>1</VersionId><VersionId>2</VersionId></Object></Delete>").is_none());
+        for n in [1024, 1025] {
+            let xml = format!(
+                "<Delete><Object><Key>{}</Key></Object></Delete>",
+                "x".repeat(n)
+            );
+            assert_eq!(parse_keys(xml.as_bytes()).is_some(), n == 1024);
         }
     }
     #[tokio::test]

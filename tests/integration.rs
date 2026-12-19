@@ -5408,8 +5408,8 @@ async fn delete_objects_partial_errors_reach_sdk() {
         assert_eq!(req.uri().path(),"/backend-only/");
         let bytes=axum::body::to_bytes(req.into_body(),8192).await.unwrap();
         let quiet=std::str::from_utf8(&bytes).unwrap().contains("<Quiet>true</Quiet>");
-        let deleted=if quiet {""}else{"<Deleted><Key>ok</Key></Deleted>"};
-        format!("<DeleteResult>{deleted}<Error><Key>bad</Key><Code>AccessDenied</Code></Error></DeleteResult>")
+        let deleted=if quiet {""}else{"<Deleted><Key>ok</Key><VersionId>v1</VersionId></Deleted>"};
+        format!("<DeleteResult>{deleted}<Error><Key>bad</Key><VersionId>v2</VersionId><Code>AccessDenied</Code></Error></DeleteResult>")
     });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (client, _, _, _dir) =
@@ -5420,6 +5420,10 @@ async fn delete_objects_partial_errors_reach_sdk() {
     for quiet in [false, true] {
         let result = delete_batch(&client, "bad", quiet).await;
         assert_eq!(result.deleted().len(), usize::from(!quiet));
+        if !quiet {
+            assert_eq!(result.deleted()[0].version_id(), Some("v1"));
+        }
+        assert_eq!(result.errors()[0].version_id(), Some("v2"));
         assert_eq!(result.errors()[0].key(), Some("bad"));
         assert_eq!(result.errors()[0].code(), Some("AccessDenied"));
     }
@@ -5449,4 +5453,230 @@ async fn delete_objects_bad_signature_never_forwarded() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn delete_objects_strict_payload_contract() {
+    use aws_sigv4::{
+        http_request::{
+            PayloadChecksumKind, SignableBody, SignableRequest, SigningParams, SigningSettings,
+            sign,
+        },
+        sign::{v4, v4a},
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = axum::Router::new().fallback(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { "<DeleteResult/>" }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_, _, proxy, _dir, _file) = build_strict_proxy_stack(&endpoint).await;
+    let uri = format!("{proxy}/{TEST_BUCKET}/?delete");
+    let identity = aws_credential_types::Credentials::new(
+        STRICT_INBOUND_KEY,
+        STRICT_INBOUND_SECRET,
+        None,
+        None,
+        "test",
+    )
+    .into();
+    let body = "<Delete><Object><Key>a</Key></Object></Delete>";
+    let digest = hex::encode(Sha256::digest(body));
+    let client = reqwest::Client::new();
+    for (hash, status) in [
+        ("STREAMING-AWS4-HMAC-SHA256-PAYLOAD", 400),
+        ("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER", 400),
+        ("STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD", 400),
+        ("STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER", 400),
+        (digest.as_str(), 403),
+        (digest.as_str(), 200),
+    ] {
+        let mut settings = SigningSettings::default();
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        let now = std::time::SystemTime::now();
+        let params: SigningParams<'_> = if hash.contains("ECDSA") {
+            v4a::SigningParams::builder()
+                .identity(&identity)
+                .region_set("us-east-1")
+                .name("s3")
+                .time(now)
+                .settings(settings)
+                .build()
+                .unwrap()
+                .into()
+        } else {
+            v4::SigningParams::builder()
+                .identity(&identity)
+                .region("us-east-1")
+                .name("s3")
+                .time(now)
+                .settings(settings)
+                .build()
+                .unwrap()
+                .into()
+        };
+        let signable = SignableRequest::new(
+            "POST",
+            uri.as_str(),
+            std::iter::empty(),
+            SignableBody::Precomputed(hash.into()),
+        )
+        .unwrap();
+        let mut req = http::Request::post(&uri).body(()).unwrap();
+        sign(signable, &params)
+            .unwrap()
+            .into_parts()
+            .0
+            .apply_to_request_http1x(&mut req);
+        let response = client
+            .post(&uri)
+            .headers(req.into_parts().0.headers)
+            .body(if status == 403 {
+                body.replace('a', "b")
+            } else {
+                body.to_owned()
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{hash}");
+        if status == 400 {
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("UnsupportedSignature")
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(status == 200));
+    }
+}
+
+#[tokio::test]
+async fn delete_objects_orders_cache_fills_around_completion() {
+    use axum::{body::Body, http::Response};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    #[derive(Default)]
+    struct Backend {
+        posts: AtomicUsize,
+        deleted: AtomicBool,
+        reading: Notify,
+        resume: Notify,
+    }
+    for outcome in ["timeout", "truncated", "rejected", "success"] {
+        let backend = Arc::new(Backend::default());
+        let mock = backend.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(move |method: http::Method| {
+            let mock = mock.clone();
+            async move {
+                if method == http::Method::POST {
+                    mock.posts.fetch_add(1, Ordering::SeqCst);
+                    match outcome {
+                        "rejected" => {
+                            return Response::builder()
+                                .status(403)
+                                .body(Body::from(
+                                    "<Error><Code>SignatureDoesNotMatch</Code></Error>",
+                                ))
+                                .unwrap();
+                        }
+                        "timeout" => std::future::pending().await,
+                        "truncated" => return Response::new(Body::from("<DeleteResult><Deleted>")),
+                        _ => mock.deleted.store(true, Ordering::SeqCst),
+                    }
+                    return Response::new(Body::from("<DeleteResult/>"));
+                }
+                if mock.deleted.load(Ordering::SeqCst) {
+                    return Response::builder()
+                        .status(404)
+                        .body(Body::from("<Error><Code>NoSuchKey</Code></Error>"))
+                        .unwrap();
+                }
+                if outcome == "success" {
+                    mock.reading.notify_one();
+                    mock.resume.notified().await;
+                }
+                Response::builder()
+                    .header("etag", "\"old\"")
+                    .body(Body::from("old"))
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_, http, proxy, dir) =
+            build_proxy_stack_with_opts(&endpoint, tempfile::tempdir().unwrap(), |c| {
+                if outcome == "timeout" {
+                    c.upstream_request_timeout_ms = 300;
+                }
+            })
+            .await;
+        let key = "script_bundle/late.js";
+        let read = || {
+            let client = http.clone();
+            let url = proxy.clone();
+            tokio::spawn(async move { raw_get(&client, &url, key).await })
+        };
+        let early = if outcome == "success" {
+            let task = read();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                backend.reading.notified(),
+            )
+            .await
+            .unwrap();
+            Some(task)
+        } else {
+            None
+        };
+        let response = http
+            .post(format!("{proxy}/{TEST_BUCKET}?delete"))
+            .body(format!(
+                "<Delete><Object><Key>{key}</Key></Object></Delete>"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            match outcome {
+                "timeout" => 504,
+                "rejected" => 403,
+                _ => 200,
+            }
+        );
+        assert_eq!(backend.posts.load(Ordering::SeqCst), 1);
+        let fenced = std::fs::read_dir(dir.path()).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".pending-delete-")
+        });
+        assert_eq!(fenced, matches!(outcome, "timeout" | "truncated"));
+        if outcome == "rejected" {
+            assert_eq!(read().await.unwrap().2.as_deref(), Some("MISS"));
+            assert_eq!(read().await.unwrap().2.as_deref(), Some("HIT"));
+            continue;
+        }
+        let old = if let Some(task) = early {
+            backend.resume.notify_one();
+            task.await.unwrap()
+        } else {
+            // The backend hasn't committed yet. This read must not refill.
+            let old = read().await.unwrap();
+            assert_ne!(read().await.unwrap().2.as_deref(), Some("HIT"));
+            backend.deleted.store(true, Ordering::SeqCst);
+            old
+        };
+        assert_eq!(old.1, b"old");
+        assert_eq!(read().await.unwrap().0, 404, "{outcome}");
+    }
 }

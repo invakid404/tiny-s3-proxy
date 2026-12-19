@@ -809,30 +809,68 @@ mod tests {
         assert_eq!(reqs[0].1, "/test-backend/key?list-type=2");
     }
 
-    // ---- URL construction (virtual-hosted-style) ----
     #[tokio::test]
-    async fn test_url_construction_virtual_hosted_style() {
-        // Virtual-hosted style rewrites bucket to subdomain.
-        // DNS won't resolve bucket.127.0.0.1, so expect a connection error
-        // (ProxyError::Backend), not an internal error.
-        let mut config = test_config_for_passthrough("http://127.0.0.1:19999");
-        config.backend_use_path_style = false;
-        let state = build_passthrough_state(config);
-
-        let headers = HeaderMap::new();
-        let resp = handle_passthrough(
-            &state,
-            "GET",
-            "/test-backend/mykey",
-            None,
-            &headers,
-            Body::empty(),
-            "req-vh",
-        )
-        .await;
-
-        // Should be a backend error (502 Bad Gateway) — not 500 Internal.
-        assert_eq!(resp.status(), 502);
+    async fn dispatch_checks_bucket_and_destination() {
+        use crate::handlers::handle_s3_request;
+        use axum::extract::State;
+        for backend in ["windmill-cache", "windmill-cache-us"] {
+            for path_style in [true, false] {
+                let mock = MockUpstream::new(200);
+                let addr = start_mock_upstream(mock.clone()).await;
+                let socket: std::net::SocketAddr =
+                    addr.strip_prefix("http://").unwrap().parse().unwrap();
+                let mut config =
+                    test_config_for_passthrough(&format!("http://storage.test:{}", socket.port()));
+                config.backend_use_path_style = path_style;
+                config.frontend_bucket = "windmill-cache".into();
+                config.backend_bucket = backend.into();
+                let host = if path_style {
+                    "storage.test".into()
+                } else {
+                    format!("{backend}.storage.test")
+                };
+                let mut state = build_passthrough_state(config);
+                Arc::get_mut(&mut state).unwrap().http_client = reqwest::Client::builder()
+                    .no_proxy()
+                    .resolve(&host, socket)
+                    .build()
+                    .unwrap();
+                for req in [
+                    http::Request::get("/wrong/key?acl"),
+                    http::Request::get("/windmill%2Dcache/key?acl"),
+                    http::Request::get("//key?acl"),
+                    http::Request::get("/windmill-cache-extra/key?acl"),
+                    http::Request::put("/windmill-cache/key")
+                        .header("x-amz-copy-source", "/other/src"),
+                    http::Request::post("/windmill-cache/key?delete"),
+                    http::Request::post("/windmill-cache//?%64elete"),
+                ] {
+                    assert!(
+                        handle_s3_request(State(state.clone()), req.body(Body::empty()).unwrap())
+                            .await
+                            .status()
+                            .is_client_error()
+                    );
+                }
+                assert_eq!(mock.received_count.load(Ordering::SeqCst), 0);
+                let req = http::Request::get("/windmill-cache/key?acl")
+                    .header("host", "frontend.test")
+                    .body(Body::empty())
+                    .unwrap();
+                assert_eq!(handle_s3_request(State(state), req).await.status(), 200);
+                let seen = mock.requests.lock().await;
+                assert_eq!(seen.len(), 1);
+                assert_eq!(seen[0].2["host"], format!("{host}:{}", socket.port()));
+                assert_eq!(
+                    seen[0].1,
+                    if path_style {
+                        format!("/{backend}/key?acl")
+                    } else {
+                        "/key?acl".into()
+                    }
+                );
+            }
+        }
     }
 
     // ---- Header stripping: auth/hop-by-hop headers not forwarded to upstream ----
@@ -1613,7 +1651,7 @@ mod tests {
             }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let state = build_passthrough_state(cfg);
+        let state = build_passthrough_state(cfg.clone());
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>a&amp;b</Key></Object><Quiet>true</Quiet></Delete>"#;
         let mut headers = http::HeaderMap::new();
         for (k, v) in [
@@ -1639,16 +1677,21 @@ mod tests {
         ] {
             headers.insert(k, v.parse().unwrap());
         }
-        let mut req = http::Request::post("/test-frontend/?delete")
-            .body(Body::from(xml))
-            .unwrap();
-        *req.headers_mut() = headers.clone();
-        assert_eq!(
-            crate::handlers::handle_s3_request(axum::extract::State(state.clone()), req)
-                .await
-                .status(),
-            200
-        );
+        for unsigned in [true, false] {
+            let mut config = cfg.clone();
+            config.passthrough_unsigned_payload = unsigned;
+            let state = build_passthrough_state(config);
+            let mut req = http::Request::post("/test-frontend/?delete")
+                .body(Body::from(xml))
+                .unwrap();
+            *req.headers_mut() = headers.clone();
+            assert_eq!(
+                crate::handlers::handle_s3_request(axum::extract::State(state.clone()), req)
+                    .await
+                    .status(),
+                200
+            );
+        }
         // Control with the SDK header set, then the regression: signing
         // first,café but dropping the second field on the wire caused 403.
         for extra in [false, true] {
