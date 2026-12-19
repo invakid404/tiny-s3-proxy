@@ -1,5 +1,6 @@
 pub mod aws_chunked;
 pub mod delete;
+mod delete_objects;
 pub mod get;
 pub mod head;
 pub mod list;
@@ -247,7 +248,11 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
     if let (Some(v), Some(verifier)) = (verified.as_ref(), state.inbound_sigv4.as_ref())
         && v.payload.requires_body_bytes()
     {
-        match axum::body::to_bytes(body, state.config.max_request_body_bytes as usize).await {
+        let mut limit = state.config.max_request_body_bytes as usize;
+        if matches!(parsed.operation, S3Operation::DeleteObjects { .. }) {
+            limit = limit.min(delete_objects::MAX_BODY);
+        }
+        match axum::body::to_bytes(body, limit).await {
             Ok(bytes) => {
                 if let Err(s3err) = verifier.verify_payload_hash(v, &bytes, &parsed.request_id) {
                     let response = s3err.to_response();
@@ -328,6 +333,15 @@ pub async fn handle_s3_request<B: Backend + 'static, C: CacheStore + 'static>(
                     }
                 }
             }
+        }
+        S3Operation::DeleteObjects { .. } => {
+            delete_objects::handle(
+                state.clone(),
+                &parts.headers,
+                body,
+                parsed.request_id.clone(),
+            )
+            .await
         }
         S3Operation::DeleteObject { key, .. } => {
             if has_unsupported_write_modifiers(&parsed.extra_amz_headers, &parts.headers) {

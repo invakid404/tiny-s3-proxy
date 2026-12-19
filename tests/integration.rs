@@ -26,9 +26,11 @@ use tiny_s3_proxy::handlers;
 // Test infrastructure
 // ---------------------------------------------------------------------------
 
-const TEST_ACCESS_KEY: &str = "testuser";
-const TEST_SECRET_KEY: &str = "secret";
-const TEST_BUCKET: &str = "test-bucket";
+mod common;
+use common::{
+    TEST_ACCESS_KEY, TEST_BUCKET, TEST_SECRET_KEY, build_proxy_stack_inner, build_raw_s3_client,
+    default_proxy_test_config,
+};
 
 /// Start a VersityGW container and return it along with the endpoint URL.
 async fn start_versitygw() -> (testcontainers::ContainerAsync<GenericImage>, String) {
@@ -56,23 +58,6 @@ async fn start_versitygw() -> (testcontainers::ContainerAsync<GenericImage>, Str
     let port = container.get_host_port_ipv4(10000).await.unwrap();
     let endpoint = format!("http://127.0.0.1:{}", port);
     (container, endpoint)
-}
-
-/// Build a raw S3 client pointed at the given endpoint.
-async fn build_raw_s3_client(
-    endpoint: &str,
-    access_key: &str,
-    secret_key: &str,
-) -> aws_sdk_s3::Client {
-    let creds = aws_credential_types::Credentials::new(access_key, secret_key, None, None, "test");
-    let config = aws_sdk_s3::config::Builder::new()
-        .endpoint_url(endpoint)
-        .region(aws_sdk_s3::config::Region::new("us-east-1"))
-        .credentials_provider(creds)
-        .force_path_style(true)
-        .behavior_version_latest()
-        .build();
-    aws_sdk_s3::Client::from_conf(config)
 }
 
 /// Variant of `build_raw_s3_client` that uses a caller-supplied
@@ -236,128 +221,6 @@ fn reqwest_client_trusting(ca_pem: &str) -> reqwest::Client {
         .tls_certs_only(std::iter::once(cert))
         .build()
         .expect("build reqwest client trusting test CA")
-}
-
-/// Build the default test `Config` aimed at `backend_endpoint`, using the
-/// given auth mode / allowed keys and rooting the cache at `cache_dir`. Pulled
-/// out so tests that need a non-default Config (e.g. a small
-/// `max_request_body_bytes`, or `passthrough_unsigned_payload`) can start from
-/// this baseline and mutate via `build_proxy_stack_with_opts`.
-fn default_proxy_test_config(
-    backend_endpoint: &str,
-    auth_mode: AuthMode,
-    allowed_keys: Vec<String>,
-    cache_dir: &std::path::Path,
-) -> Config {
-    Config {
-        s3_listen_addr: "127.0.0.1:0".to_string(),
-        admin_listen_addr: "127.0.0.1:0".to_string(),
-        frontend_bucket: TEST_BUCKET.to_string(),
-        auth_mode,
-        allowed_frontend_keys: allowed_keys,
-        backend_endpoint: backend_endpoint.to_string(),
-        backend_region: "us-east-1".to_string(),
-        backend_bucket: TEST_BUCKET.to_string(),
-        backend_access_key_id: TEST_ACCESS_KEY.to_string(),
-        backend_secret_access_key: TEST_SECRET_KEY.to_string(),
-        backend_use_path_style: true,
-        backend_allow_http: true,
-        cache_dir: cache_dir.to_path_buf(),
-        cache_max_bytes: 100 * 1024 * 1024,
-        cache_max_object_bytes: 10 * 1024 * 1024,
-        cacheable_prefixes: vec!["script_bundle/".into(), "bun_bundle/".into(), "tar/".into()],
-        cache_serve_stale_on_error: true,
-        cache_eviction_interval_secs: 3600,
-        get_max_attempts: 3,
-        head_max_attempts: 3,
-        list_max_attempts: 3,
-        put_max_attempts: 1,
-        delete_max_attempts: 2,
-        retry_base_backoff_ms: 50,
-        upstream_connect_timeout_ms: 5000,
-        upstream_request_timeout_ms: 30000,
-        max_request_body_bytes: 268_435_456,
-        passthrough_unsigned_payload: false,
-        inbound_auth_verify_signatures: false,
-        inbound_credentials_path: None,
-        inbound_auth_max_skew_secs: 900,
-    }
-}
-
-/// Shared proxy stack builder. `build_proxy_stack`, `build_proxy_stack_allowlist`
-/// and `build_proxy_stack_with_opts` delegate here. The caller owns the
-/// `cache_dir` `TempDir` (returned in the result tuple) and supplies a
-/// `mutate_config` closure that can patch the default `Config` before the
-/// stack is spun up. Pass an identity closure when no overrides are needed.
-async fn build_proxy_stack_inner<F>(
-    backend_endpoint: &str,
-    auth_mode: AuthMode,
-    allowed_keys: Vec<String>,
-    cache_dir: tempfile::TempDir,
-    mutate_config: F,
-) -> (
-    aws_sdk_s3::Client,
-    reqwest::Client,
-    String,
-    tempfile::TempDir,
-)
-where
-    F: FnOnce(&mut Config),
-{
-    let mut config =
-        default_proxy_test_config(backend_endpoint, auth_mode, allowed_keys, cache_dir.path());
-    mutate_config(&mut config);
-
-    let s3_backend = backend::client::S3Backend::from_config(&config)
-        .await
-        .expect("build S3 backend");
-
-    let cache_policy = cache::policy::CachePolicy::new(
-        config.cacheable_prefixes.clone(),
-        config.cache_max_object_bytes,
-    );
-    let disk_cache = cache::DiskCache::new(
-        config.cache_dir.clone(),
-        config.cache_max_bytes,
-        cache_policy.clone(),
-    )
-    .await
-    .expect("build disk cache");
-
-    let singleflight = Arc::new(cache::SingleFlight::new());
-    let authenticator = Arc::from(auth::create_request_gate(&config));
-
-    let state = Arc::new(handlers::AppState {
-        backend: Arc::new(s3_backend),
-        cache: Arc::new(disk_cache),
-        singleflight,
-        auth: authenticator,
-        inbound_sigv4: None,
-        policy: cache_policy,
-        config: Arc::new(config),
-        frontend_bucket: Arc::from(TEST_BUCKET),
-        backend_bucket: Arc::from(TEST_BUCKET),
-        http_client: reqwest::Client::new(),
-    });
-
-    let app = axum::Router::new()
-        .fallback(handlers::handle_s3_request)
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind listener");
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    let proxy_endpoint = format!("http://127.0.0.1:{}", addr.port());
-    let proxy_client = build_raw_s3_client(&proxy_endpoint, TEST_ACCESS_KEY, TEST_SECRET_KEY).await;
-    let http_client = reqwest::Client::new();
-
-    (proxy_client, http_client, proxy_endpoint, cache_dir)
 }
 
 async fn build_proxy_stack_allowlist(
@@ -5481,5 +5344,109 @@ async fn test_strict_sigv4a_streaming_put_tampered_chunk_rejected() {
     assert!(
         head.is_err(),
         "object must not exist on the backend after a tampered SigV4A chunk was rejected",
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn delete_objects_mapped_bucket_and_cache() {
+    let (_container, endpoint) = start_versitygw().await;
+    let backend = build_raw_s3_client(&endpoint, TEST_ACCESS_KEY, TEST_SECRET_KEY).await;
+    backend
+        .create_bucket()
+        .bucket("backend-only")
+        .send()
+        .await
+        .unwrap();
+    let (client, http, proxy, _dir) =
+        build_proxy_stack_with_opts(&endpoint, tempfile::tempdir().unwrap(), |c| {
+            c.backend_bucket = "backend-only".into()
+        })
+        .await;
+    let key = "script_bundle/a&b.js";
+    for quiet in [true, false] {
+        put_object(&client, key, b"old").await;
+        let _ = raw_get(&http, &proxy, key).await;
+        assert_eq!(raw_get(&http, &proxy, key).await.2.as_deref(), Some("HIT"));
+        let result = delete_batch(&client, key, quiet).await;
+        // Versity may report successes even in Quiet mode.
+        if !quiet {
+            assert_eq!(result.deleted()[0].key(), Some(key));
+        }
+        assert!(result.errors().is_empty());
+        assert_eq!(raw_get(&http, &proxy, key).await.0, 404);
+    }
+}
+
+async fn delete_batch(
+    client: &aws_sdk_s3::Client,
+    key: &str,
+    quiet: bool,
+) -> aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput {
+    use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+    client
+        .delete_objects()
+        .bucket(TEST_BUCKET)
+        .delete(
+            Delete::builder()
+                .objects(ObjectIdentifier::builder().key(key).build().unwrap())
+                .objects(ObjectIdentifier::builder().key("ok").build().unwrap())
+                .quiet(quiet)
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .expect("DeleteObjects")
+}
+
+#[tokio::test]
+async fn delete_objects_partial_errors_reach_sdk() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app=axum::Router::new().fallback(|req:axum::extract::Request|async move {
+        assert_eq!(req.uri().path(),"/backend-only/");
+        let bytes=axum::body::to_bytes(req.into_body(),8192).await.unwrap();
+        let quiet=std::str::from_utf8(&bytes).unwrap().contains("<Quiet>true</Quiet>");
+        let deleted=if quiet {""}else{"<Deleted><Key>ok</Key></Deleted>"};
+        format!("<DeleteResult>{deleted}<Error><Key>bad</Key><Code>AccessDenied</Code></Error></DeleteResult>")
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (client, _, _, _dir) =
+        build_proxy_stack_with_opts(&endpoint, tempfile::tempdir().unwrap(), |c| {
+            c.backend_bucket = "backend-only".into()
+        })
+        .await;
+    for quiet in [false, true] {
+        let result = delete_batch(&client, "bad", quiet).await;
+        assert_eq!(result.deleted().len(), usize::from(!quiet));
+        assert_eq!(result.errors()[0].key(), Some("bad"));
+        assert_eq!(result.errors()[0].code(), Some("AccessDenied"));
+    }
+}
+
+#[tokio::test]
+async fn delete_objects_bad_signature_never_forwarded() {
+    use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (_, _, proxy, _dir, _file) = build_strict_proxy_stack(&endpoint).await;
+    let client = build_raw_s3_client(&proxy, STRICT_INBOUND_KEY, "wrong").await;
+    let delete = Delete::builder()
+        .objects(ObjectIdentifier::builder().key("one").build().unwrap())
+        .build()
+        .unwrap();
+    let err = client
+        .delete_objects()
+        .bucket(TEST_BUCKET)
+        .delete(delete)
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(err.raw_response().unwrap().status().as_u16(), 403);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
     );
 }

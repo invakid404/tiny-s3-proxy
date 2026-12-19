@@ -370,3 +370,54 @@ async fn test_sdk_per_algorithm_checksum_setter_suppresses_reframing() {
         "expected wire body to equal the raw payload bytes"
     );
 }
+
+mod common;
+
+#[tokio::test]
+async fn delete_objects_wire() {
+    use tiny_s3_proxy::config::AuthMode;
+    // Captured from JS SDK 3.1093.0 via loopback, with Quiet enabled.
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>a&amp;b</Key></Object><Quiet>true</Quiet></Delete>"#;
+    for unsigned in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let captured = read_http_request(&mut socket).await.unwrap();
+            socket.write_all(FAKE_RESPONSE).await.unwrap();
+            captured
+        });
+        let (_, client, proxy, _dir) = common::build_proxy_stack_inner(
+            &endpoint,
+            AuthMode::TrustedInternal,
+            vec![],
+            tempfile::tempdir().unwrap(),
+            |c| {
+                c.backend_bucket = "backend-only".into();
+                c.passthrough_unsigned_payload = unsigned;
+            },
+        )
+        .await;
+        let response = client
+            .post(format!("{proxy}/{}/?delete=", common::TEST_BUCKET))
+            .header("content-type", "application/xml")
+            .header("x-amz-sdk-checksum-algorithm", "CRC32")
+            .header("x-amz-checksum-crc32", "1WJjgg==")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let wire = server.await.unwrap();
+        assert!(
+            wire.raw
+                .starts_with(b"POST /backend-only/?delete= HTTP/1.1\r\n")
+        );
+        assert_eq!(wire.body(), body.as_bytes());
+        assert_eq!(wire.header("content-length"), Some("157"));
+        assert_eq!(wire.header("content-md5"), Some("pDq3KekH2d1MqrU+W3HRfQ=="));
+        assert!(wire.header("authorization").is_some());
+        assert!(wire.header("x-amz-checksum-crc32").is_none());
+        assert!(wire.header("x-amz-sdk-checksum-algorithm").is_none());
+    }
+}

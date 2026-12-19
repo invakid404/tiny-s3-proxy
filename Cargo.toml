@@ -19,6 +19,7 @@ hmac = "=0.13.0"
 http = "=1.5.0"
 http-body-util = "=0.1.5"
 httpdate = "=1.0.3"
+md-5 = "=0.11.0"
 metrics = "=0.24.6"
 metrics-exporter-prometheus = "=0.18.3"
 # Pin metrics-util to the same version metrics-exporter-prometheus 0.18.3

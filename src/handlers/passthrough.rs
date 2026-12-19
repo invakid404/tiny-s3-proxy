@@ -137,6 +137,23 @@ where
     C: CacheStore,
     Now: Fn() -> SystemTime + Send + Sync,
 {
+    // Dispatch has already mapped the bucket. Reject paths that the URL
+    // parser could normalize into another bucket, and secondary copy targets.
+    let bucket = path.strip_prefix('/').and_then(|p| p.split('/').next());
+    if bucket != Some(state.backend_bucket.as_ref())
+        || path.contains('\\')
+        || path.split('/').any(|segment| {
+            matches!(
+                percent_encoding::percent_decode_str(segment)
+                    .decode_utf8()
+                    .as_deref(),
+                Ok("." | "..")
+            )
+        })
+        || original_headers.contains_key("x-amz-copy-source")
+    {
+        return S3Error::access_denied(request_id).to_response();
+    }
     // 1. Build the upstream URL.
     // When backend_use_path_style is false, rewrite to virtual-hosted-style:
     //   https://bucket.endpoint/key  instead of  https://endpoint/bucket/key
@@ -231,6 +248,9 @@ where
             || connection_nominated.iter().any(|h| h == name_str)
         {
             continue;
+        }
+        if std::str::from_utf8(value.as_bytes()).is_err() {
+            return S3Error::invalid_request("Invalid header encoding", request_id).to_response();
         }
         base_headers.append(name.clone(), value.clone());
     }
@@ -333,10 +353,12 @@ where
             let signable = match SignableRequest::new(
                 signable_request.method().as_str(),
                 signable_request.uri().to_string(),
-                signable_request
-                    .headers()
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), std::str::from_utf8(v.as_bytes()).unwrap_or(""))),
+                signable_request.headers().iter().map(|(k, v)| {
+                    (
+                        k.as_str(),
+                        std::str::from_utf8(v.as_bytes()).expect("validated UTF-8"),
+                    )
+                }),
                 signable_body,
             ) {
                 Ok(s) => s,
@@ -363,9 +385,7 @@ where
                 .http_client
                 .request(reqwest_method.clone(), &upstream_url);
             for (name, value) in signable_request.headers() {
-                if let Ok(v) = value.to_str() {
-                    req_builder = req_builder.header(name.as_str(), v);
-                }
+                req_builder = req_builder.header(name, value);
             }
             // Bytes clone is O(1) (reference-counted), safe for retries.
             if !body_bytes.is_empty() {
@@ -495,10 +515,12 @@ where
         let signable = match SignableRequest::new(
             signable_request.method().as_str(),
             signable_request.uri().to_string(),
-            signable_request
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.as_str(), std::str::from_utf8(v.as_bytes()).unwrap_or(""))),
+            signable_request.headers().iter().map(|(k, v)| {
+                (
+                    k.as_str(),
+                    std::str::from_utf8(v.as_bytes()).expect("validated UTF-8"),
+                )
+            }),
             SignableBody::UnsignedPayload,
         ) {
             Ok(s) => s,
@@ -522,9 +544,7 @@ where
 
         let mut req_builder = state.http_client.request(reqwest_method, &upstream_url);
         for (name, value) in signable_request.headers() {
-            if let Ok(v) = value.to_str() {
-                req_builder = req_builder.header(name.as_str(), v);
-            }
+            req_builder = req_builder.header(name, value);
         }
         // Forward Content-Length from the inbound request when present and
         // parseable. SKIP_REQUEST_HEADERS strips content-length from the
@@ -803,7 +823,7 @@ mod tests {
         let resp = handle_passthrough(
             &state,
             "GET",
-            "/mybucket/mykey",
+            "/test-backend/mykey",
             None,
             &headers,
             Body::empty(),
@@ -1515,5 +1535,141 @@ mod tests {
             reqs[0].2.get("content-length").is_none(),
             "upstream should not receive an unparseable Content-Length"
         );
+    }
+
+    #[tokio::test]
+    async fn passthrough_bucket_guard() {
+        let mock = MockUpstream::new(200);
+        let state = build_passthrough_state(test_config_for_passthrough(
+            &start_mock_upstream(mock.clone()).await,
+        ));
+        for path in [
+            "/other/key",
+            "/test-backend/../other/key",
+            "/test-backend/%2e%2E/other/key",
+        ] {
+            assert_eq!(
+                handle_passthrough(
+                    &state,
+                    "GET",
+                    path,
+                    None,
+                    &HeaderMap::new(),
+                    Body::empty(),
+                    "guard"
+                )
+                .await
+                .status(),
+                403
+            );
+        }
+        let req = http::Request::get("/test-frontend/key?acl")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            crate::handlers::handle_s3_request(axum::extract::State(state), req)
+                .await
+                .status(),
+            200
+        );
+        let seen = mock.requests.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, "/test-backend/key?acl");
+    }
+    #[tokio::test]
+    async fn delete_wire_signature() {
+        use crate::auth::{credentials::StaticInboundCredentials, sigv4::SigV4Verifier};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg =
+            test_config_for_passthrough(&format!("http://{}", listener.local_addr().unwrap()));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let credentials = serde_json::json!({
+            "version":1,
+            "credentials":[{"access_key_id":cfg.backend_access_key_id,
+                            "secret_access_key":cfg.backend_secret_access_key}]
+        });
+        std::fs::write(file.path(), credentials.to_string()).unwrap();
+        let verifier = Arc::new(SigV4Verifier::new(
+            Arc::new(StaticInboundCredentials::load_from_file(file.path()).unwrap()),
+            Duration::from_secs(60),
+        ));
+        let app = axum::Router::new().fallback(move |req: http::Request<Body>| {
+            let verifier = verifier.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                assert_eq!(parts.uri.path(), "/test-backend/");
+                if parts.uri.query() == Some("delete=") {
+                    assert_eq!(parts.headers["content-md5"], "pDq3KekH2d1MqrU+W3HRfQ==");
+                    assert!(!parts.headers.contains_key("x-amz-checksum-crc32"));
+                }
+                let bytes = axum::body::to_bytes(body, 1024).await.unwrap();
+                if let Err(e) = verifier
+                    .verify(&parts, "wire")
+                    .and_then(|v| verifier.verify_payload_hash(&v, &bytes, "wire"))
+                {
+                    return e.to_response();
+                }
+                Response::new(Body::empty())
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = build_passthrough_state(cfg);
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>a&amp;b</Key></Object><Quiet>true</Quiet></Delete>"#;
+        let mut headers = http::HeaderMap::new();
+        for (k, v) in [
+            ("content-type", "application/xml"),
+            ("content-length", "157"),
+            ("connection", "keep-alive"),
+            (
+                "x-amz-content-sha256",
+                "3ca74254905ce107863dcc13b45489b03060235c4930de98e97f2410e4b3aade",
+            ),
+            ("x-amz-sdk-checksum-algorithm", "CRC32"),
+            ("x-amz-checksum-crc32", "1WJjgg=="),
+            ("x-amz-user-agent", "aws-sdk-js/3.1092.0"),
+            (
+                "user-agent",
+                "aws-sdk-js/3.1092.0 ua/2.1 os/darwin#27.4.0 lang/js md/nodejs#24.13.0 api/s3#3.1092.0 m/N,Z,b,U,E,e",
+            ),
+            (
+                "amz-sdk-invocation-id",
+                "41670737-96da-4bd6-873b-b884bcee2239",
+            ),
+            ("amz-sdk-request", "attempt=1; max=3"),
+        ] {
+            headers.insert(k, v.parse().unwrap());
+        }
+        let mut req = http::Request::post("/test-frontend/?delete")
+            .body(Body::from(xml))
+            .unwrap();
+        *req.headers_mut() = headers.clone();
+        assert_eq!(
+            crate::handlers::handle_s3_request(axum::extract::State(state.clone()), req)
+                .await
+                .status(),
+            200
+        );
+        // Control with the SDK header set, then the regression: signing
+        // first,café but dropping the second field on the wire caused 403.
+        for extra in [false, true] {
+            if extra {
+                headers.insert("x-extra", "first".parse().unwrap());
+                headers.append(
+                    "x-extra",
+                    http::HeaderValue::from_bytes("café".as_bytes()).unwrap(),
+                );
+            }
+            let resp = handle_passthrough(
+                &state,
+                "POST",
+                "/test-backend/",
+                Some("delete"),
+                &headers,
+                Body::from(xml),
+                "wire",
+            )
+            .await;
+            assert_eq!(resp.status(), 200, "extra header: {extra}");
+        }
     }
 }
