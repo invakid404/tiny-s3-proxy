@@ -5940,6 +5940,12 @@ async fn copy_ambiguous_failure_blocks_stale_destination() {
         (
             "",
             200,
+            r#"<1:CopyObjectResult xmlns:1="http://s3.amazonaws.com/doc/2006-03-01/"><1:ETag>ok</1:ETag></1:CopyObjectResult>"#,
+            false,
+        ),
+        (
+            "",
+            200,
             r#"<!--before--><s:CopyObjectResult xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/"><s:ETag>ok</s:ETag></s:CopyObjectResult><!--after-->"#,
             true,
         ),

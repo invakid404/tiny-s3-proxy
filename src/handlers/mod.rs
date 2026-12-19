@@ -169,6 +169,14 @@ fn frontend_uri(
     if host.as_str().contains('@') {
         return Err(());
     }
+    // Authority::host includes IPv6 brackets but discards even malformed ports.
+    let tail = host.as_str().strip_prefix(host.host()).ok_or(())?;
+    if !tail.is_empty() {
+        let port = tail.strip_prefix(':').ok_or(())?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return Err(());
+        }
+    }
     let Some(suffix) = suffix else {
         return Ok(None);
     };
@@ -202,6 +210,23 @@ fn frontend_host_routing_is_explicit() {
         "/bucket/?list-type=2"
     );
     assert_eq!(req.uri(), "/?list-type=2");
+}
+
+#[test]
+fn frontend_host_validates_explicit_ports() {
+    for host in ["bucket.proxy.test", "[::1]"] {
+        for port in ["", ":0", ":65535", ":", ":bogus", ":+1", ":65536"] {
+            let mut req = Request::get("/")
+                .header("host", format!("{host}{port}"))
+                .body(())
+                .unwrap();
+            assert_eq!(
+                frontend_uri(&mut req, "bucket", Some("proxy.test")).is_ok(),
+                matches!(port, "" | ":0" | ":65535"),
+                "{host}{port}"
+            );
+        }
+    }
 }
 
 /// Main S3 request handler. All S3 API calls go through this function.

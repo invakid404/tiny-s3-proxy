@@ -243,6 +243,16 @@ fn xml_char(c: char) -> bool {
     matches!(c,'\t'|'\r'|'\n'|' '..='\u{d7ff}'|'\u{e000}'..='\u{fffd}'|'\u{10000}'..='\u{10ffff}')
 }
 
+// NsReader resolves aliases without checking their syntax. An XML NCName
+// uses the XML Name productions with colons excluded, including after the start.
+fn is_ncname(name: &str) -> bool {
+    use xmlparser::XmlCharExt;
+    let mut chars = name.chars();
+    !name.contains(':')
+        && chars.next().is_some_and(|c| c.is_xml_name_start())
+        && chars.all(|c| c.is_xml_name())
+}
+
 fn copy_etag(xml: &str) -> Option<String> {
     use quick_xml::{
         events::Event,
@@ -294,6 +304,9 @@ fn copy_etag(xml: &str) -> Option<String> {
                     ResolveResult::Bound(Namespace(S3_NS)) => Some(S3_NS),
                     _ => return None,
                 };
+                if e.name().prefix().is_some_and(|p| !is_ncname(p.as_ref())) {
+                    return None;
+                }
                 for attr in e.attributes() {
                     let a = attr.ok()?;
                     // Unused declarations (e.g. xmlns:xsi) don't change the
@@ -304,7 +317,7 @@ fn copy_etag(xml: &str) -> Option<String> {
                         return None;
                     }
                     if let PrefixDeclaration::Named(prefix) = binding
-                        && (prefix.is_empty() || prefix.contains(':') || uri.is_empty())
+                        && (!is_ncname(prefix) || uri.is_empty())
                     {
                         return None;
                     }
@@ -431,6 +444,35 @@ mod tests {
             r#"<CopyObjectResult xmlns:x="&bogus;"><ETag>abc</ETag></CopyObjectResult>"#.into(),
         ] {
             assert!(!complete_copy(xml.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn copy_result_requires_ncname_prefixes() {
+        let ns = "http://s3.amazonaws.com/doc/2006-03-01/";
+        for (prefix, valid) in [
+            ("1", false),
+            ("-x", false),
+            (".foo", false),
+            ("\u{301}x", false),
+            ("s!", false),
+            ("s:x", false),
+            ("_s3.v-1", true),
+            ("λ\u{301}", true),
+        ] {
+            for xml in [
+                format!(
+                    r#"<{prefix}:CopyObjectResult xmlns:{prefix}="{ns}"><{prefix}:ETag>ok</{prefix}:ETag></{prefix}:CopyObjectResult>"#
+                ),
+                format!(
+                    r#"<CopyObjectResult xmlns="{ns}"><{prefix}:ETag xmlns:{prefix}="{ns}">ok</{prefix}:ETag></CopyObjectResult>"#
+                ),
+                format!(
+                    r#"<CopyObjectResult xmlns:{prefix}="{ns}"><ETag>ok</ETag></CopyObjectResult>"#
+                ),
+            ] {
+                assert_eq!(complete_copy(xml.as_bytes()), valid, "{xml}");
+            }
         }
     }
 
