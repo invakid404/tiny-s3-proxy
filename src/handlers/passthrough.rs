@@ -26,16 +26,74 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
     "upgrade",
 ];
 
-/// Additional request-side headers that must not be forwarded because they
-/// are set by the SigV4 signer or managed by the HTTP client.
-const SKIP_REQUEST_HEADERS: &[&str] = &[
-    "authorization",
-    "x-amz-date",
-    "x-amz-content-sha256",
-    "x-amz-security-token",
-    "host",
-    "content-length", // reqwest sets this from body
-];
+/// Only sign and forward S3 operation inputs. Transport headers may change
+/// in transit, and forwarding other x-amz-* fields unsigned isn't safe.
+/// The signer and HTTP client supply auth, host and framing. Only the copy
+/// handler can supply x-amz-copy-source itself, after bucket mapping.
+fn is_s3_request_header(name: &str) -> bool {
+    super::modifiers::WRITE_MODIFYING_BASE.contains(&name)
+        || name.starts_with("x-amz-meta-")
+        || name.starts_with("x-amz-checksum-")
+        || matches!(
+            name,
+            "cache-control"
+                | "content-disposition"
+                | "content-encoding"
+                | "content-language"
+                | "content-md5"
+                | "content-type"
+                | "expires"
+                | "if-match"
+                | "if-modified-since"
+                | "if-none-match"
+                | "if-unmodified-since"
+                | "range"
+                | "x-amz-sdk-checksum-algorithm"
+                | "x-amz-decoded-content-length"
+                | "x-amz-trailer"
+                | "x-amz-copy-source-if-match"
+                | "x-amz-copy-source-if-modified-since"
+                | "x-amz-copy-source-if-none-match"
+                | "x-amz-copy-source-if-unmodified-since"
+                | "x-amz-copy-source-range"
+                | "x-amz-copy-source-server-side-encryption-customer-algorithm"
+                | "x-amz-copy-source-server-side-encryption-customer-key"
+                | "x-amz-copy-source-server-side-encryption-customer-key-md5"
+                | "x-amz-source-expected-bucket-owner"
+                | "x-amz-metadata-directive"
+                | "x-amz-tagging-directive"
+                | "x-amz-object-annotation-directive"
+                | "x-amz-object-attributes"
+                | "x-amz-object-if-match"
+                | "x-amz-object-lock-event-hold"
+                | "x-amz-object-lock-event-hold-duration-days"
+                | "x-amz-object-lock-event-hold-duration-years"
+                | "x-amz-optional-object-attributes"
+                | "x-amz-max-parts"
+                | "x-amz-part-number-marker"
+                | "x-amz-grant-write"
+                | "x-amz-bucket-namespace"
+                | "x-amz-bucket-object-lock-enabled"
+                | "x-amz-bucket-object-lock-token"
+                | "x-amz-confirm-remove-self-bucket-access"
+                | "x-amz-object-ownership"
+                | "x-amz-skip-destination-validation"
+                | "x-amz-transition-default-minimum-object-size"
+                | "x-amz-create-session-mode"
+                | "x-amz-client-token"
+                | "x-amz-rename-source"
+                | "x-amz-rename-source-if-match"
+                | "x-amz-rename-source-if-modified-since"
+                | "x-amz-rename-source-if-none-match"
+                | "x-amz-rename-source-if-unmodified-since"
+                // R2 S3 extensions, including destination preconditions.
+                | "cf-copy-destination-if-match"
+                | "cf-copy-destination-if-none-match"
+                | "cf-copy-destination-if-modified-since"
+                | "cf-copy-destination-if-unmodified-since"
+                | "cf-create-bucket-if-missing"
+        )
+}
 
 /// Compute the lowercase hex SHA-256 of `bytes`.
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -118,8 +176,8 @@ pub(super) fn source_bucket(headers: &http::HeaderMap) -> Option<String> {
 /// This handler intentionally bypasses the `Backend` trait. The Backend
 /// trait exposes typed methods (get_object, put_object, etc.) for operations
 /// the proxy understands. Passthrough exists for operations the proxy does
-/// NOT model — it forwards the raw HTTP request with all its headers and
-/// body intact. Re-signing with SigV4 requires access to the raw URL, headers,
+/// NOT model — it forwards S3 request headers and the raw body.
+/// Re-signing with SigV4 requires access to the raw URL, headers,
 /// and body bytes, which typed trait methods cannot provide. Abstracting
 /// this behind a trait would either leak HTTP details into the trait or
 /// require a second "raw proxy" trait that duplicates the HTTP client logic.
@@ -316,16 +374,12 @@ where
         (None, Some(body))
     };
 
-    // 4. Build "base headers" for signing — filtered original headers without
-    //    auth/hop-by-hop headers. These don't change across retry attempts.
+    // 4. Filter once for both signing and sending, across all attempts.
     let mut base_headers = http::HeaderMap::new();
     let connection_nominated = collect_connection_nominated(original_headers);
     for (name, value) in original_headers {
         let name_str = name.as_str();
-        if SKIP_REQUEST_HEADERS.contains(&name_str)
-            || HOP_BY_HOP_HEADERS.contains(&name_str)
-            || connection_nominated.iter().any(|h| h == name_str)
-        {
+        if !is_s3_request_header(name_str) || connection_nominated.iter().any(|h| h == name_str) {
             continue;
         }
         if std::str::from_utf8(value.as_bytes()).is_err() {
@@ -637,7 +691,7 @@ where
             req_builder = req_builder.header(name, value);
         }
         // Forward Content-Length from the inbound request when present and
-        // parseable. SKIP_REQUEST_HEADERS strips content-length from the
+        // parseable. The allowlist excludes content-length from the
         // signed headers, and the buffered path lets reqwest compute the
         // header from the Bytes body — but on the streaming path,
         // `wrap_stream` produces a body of unknown length, so without an
@@ -1036,13 +1090,13 @@ mod tests {
         headers.insert("x-amz-date", "20250101T000000Z".parse().unwrap());
         headers.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
         headers.insert("host", "frontend.example.com".parse().unwrap());
-        headers.insert("connection", "keep-alive, x-custom-hop".parse().unwrap());
+        headers.insert("connection", "keep-alive, X-Amz-Meta-Hop".parse().unwrap());
         headers.insert("keep-alive", "timeout=5".parse().unwrap());
         headers.insert("transfer-encoding", "chunked".parse().unwrap());
         headers.insert("proxy-authorization", "Basic abc".parse().unwrap());
-        headers.insert("x-custom-hop", "should-be-stripped".parse().unwrap());
-        // Also add a normal header that SHOULD be forwarded.
-        headers.insert("x-custom-normal", "should-pass".parse().unwrap());
+        headers.insert("x-amz-meta-hop", "should-be-stripped".parse().unwrap());
+        headers.insert("x-custom-normal", "should-be-stripped".parse().unwrap());
+        headers.insert("range", "bytes=0-9".parse().unwrap());
 
         let _resp = handle_passthrough(
             &state,
@@ -1061,8 +1115,8 @@ mod tests {
 
         // These must NOT appear in what the upstream receives.
         assert!(
-            !upstream_headers.contains_key("x-custom-hop"),
-            "connection-nominated header x-custom-hop should be stripped"
+            !upstream_headers.contains_key("x-amz-meta-hop"),
+            "Connection must exclude even an allowlisted header"
         );
         assert!(
             !upstream_headers.contains_key("keep-alive"),
@@ -1081,11 +1135,118 @@ mod tests {
             "hop-by-hop header connection should be stripped"
         );
 
-        // Normal header should pass through.
-        assert_eq!(
-            upstream_headers.get("x-custom-normal").unwrap(),
-            "should-pass"
-        );
+        assert!(!upstream_headers.contains_key("x-custom-normal"));
+        assert_eq!(upstream_headers["range"], "bytes=0-9");
+    }
+
+    fn assert_wire_headers(headers: &HeaderMap, expected_signed: &str) {
+        let auth = headers["authorization"].to_str().unwrap();
+        let signed = auth
+            .split_once("SignedHeaders=")
+            .unwrap()
+            .1
+            .split_once(',')
+            .unwrap()
+            .0;
+        assert_eq!(signed, expected_signed);
+        for name in signed.split(';') {
+            assert!(headers.contains_key(name), "missing {name}");
+        }
+        // reqwest supplies its own Accept and manages body framing.
+        for name in headers.keys() {
+            assert!(
+                matches!(name.as_str(), "authorization" | "accept" | "content-length")
+                    || signed.split(';').any(|s| s == name.as_str()),
+                "unexpected unsigned header: {name}"
+            );
+        }
+        assert_eq!(headers["accept"], "*/*");
+    }
+
+    #[tokio::test]
+    async fn passthrough_signs_write_and_multipart_modifiers() {
+        use crate::handlers::modifiers::{MULTIPART_CHECKSUM_HEADERS, WRITE_MODIFYING_BASE};
+
+        let mock = MockUpstream::new(200);
+        let addr = start_mock_upstream(mock.clone()).await;
+        let state = build_passthrough_state(test_config_for_passthrough(&addr));
+        let mut headers = HeaderMap::new();
+        let mut expected = WRITE_MODIFYING_BASE.to_vec();
+        expected.extend_from_slice(MULTIPART_CHECKSUM_HEADERS);
+        expected.extend([
+            "x-amz-checksum-mode",
+            "x-amz-source-expected-bucket-owner",
+            "x-amz-copy-source-server-side-encryption-customer-key",
+            "x-amz-copy-source-server-side-encryption-customer-key-md5",
+            "x-amz-copy-source-server-side-encryption-customer-algorithm",
+            "x-amz-meta-key",
+        ]);
+        for &name in &expected {
+            headers.insert(name, "value".parse().unwrap());
+        }
+        let response = handle_passthrough(
+            &state,
+            "PUT",
+            "/test-backend/key",
+            None,
+            &headers,
+            Body::empty(),
+            "modifiers",
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let (_, _, wire, _) = mock.requests.lock().await.pop().unwrap();
+        for &name in &expected {
+            assert_eq!(wire[name], "value");
+        }
+        expected.extend(["host", "x-amz-content-sha256", "x-amz-date"]);
+        expected.sort_unstable();
+        assert_wire_headers(&wire, &expected.join(";"));
+    }
+
+    #[tokio::test]
+    async fn conditional_sdk_put_signs_only_s3_headers() {
+        let mock = MockUpstream::new(200);
+        let addr = start_mock_upstream(mock.clone()).await;
+        for unsigned in [false, true] {
+            let mut cfg = test_config_for_passthrough(&addr);
+            cfg.passthrough_unsigned_payload = unsigned;
+            let state = build_passthrough_state(cfg);
+            // @aws-sdk/client-s3 3.1093.0 on Bun, plus transport and unknown fields.
+            let req = http::Request::put("/test-frontend/key?x-id=PutObject")
+                .header("host", "frontend.test")
+                .header("content-length", "4")
+                .header("content-type", "application/octet-stream")
+                .header("if-none-match", "*")
+                .header("x-amz-checksum-crc32", "2H9+DA==")
+                .header("x-amz-sdk-checksum-algorithm", "CRC32")
+                .header(
+                    "amz-sdk-invocation-id",
+                    "8afeed86-351f-4056-ab01-7b15a3207e4d",
+                )
+                .header("amz-sdk-request", "attempt=1; max=3")
+                .header("user-agent", "aws-sdk-js/3.1092.0 ua/2.1")
+                .header("x-amz-user-agent", "aws-sdk-js/3.1092.0")
+                .header("accept", "application/xml")
+                .header("accept-encoding", "gzip")
+                .header("expect", "100-continue")
+                .header("x-amz-security-token", "client-token")
+                .header("x-amz-unknown", "unknown")
+                .body(Body::from("test"))
+                .unwrap();
+            let response =
+                crate::handlers::handle_s3_request(axum::extract::State(state), req).await;
+            assert_eq!(response.status(), 200);
+            let (_, uri, headers, body) = mock.requests.lock().await.pop().unwrap();
+            assert_eq!(uri, "/test-backend/key?x-id=PutObject");
+            assert_eq!(body, "test");
+            assert_eq!(headers["if-none-match"], "*");
+            assert_eq!(headers["x-amz-checksum-crc32"], "2H9+DA==");
+            assert_wire_headers(
+                &headers,
+                "content-type;host;if-none-match;x-amz-checksum-crc32;x-amz-content-sha256;x-amz-date;x-amz-sdk-checksum-algorithm",
+            );
+        }
     }
 
     // ---- SigV4 headers added to upstream request ----
@@ -1816,8 +1977,10 @@ mod tests {
                 if let Some(q) = parts.uri.query() {
                     assert_eq!(q, "partNumber=3&uploadId=id%2B1");
                     assert_eq!(parts.headers["x-amz-copy-source-range"], "bytes=0-9");
+                    assert_wire_headers(&parts.headers, "host;x-amz-content-sha256;x-amz-copy-source;x-amz-copy-source-range;x-amz-date");
                     Response::new(Body::from("<CopyPartResult/>"))
                 } else {
+                    assert_wire_headers(&parts.headers, "host;x-amz-content-sha256;x-amz-copy-source;x-amz-date");
                     Response::new(Body::from(
                         "<CopyObjectResult><ETag>ok</ETag></CopyObjectResult>",
                     ))
@@ -1845,7 +2008,17 @@ mod tests {
                 "x-amz-copy-source",
                 "test-frontend/private-source%3F%2B?versionId=v%2F1",
             );
-            let mut req = req.body(Body::empty()).unwrap();
+            let mut req = req
+                .header("accept", "*/*")
+                .header("amz-sdk-request", "attempt=1; max=3")
+                .header(
+                    "amz-sdk-invocation-id",
+                    "85dda7a5-7971-40fe-bdd4-ed7e9f5b4b83",
+                )
+                .header("user-agent", "aws-sdk-js/3.1092.0 ua/2.1")
+                .header("x-amz-user-agent", "aws-sdk-js/3.1092.0")
+                .body(Body::empty())
+                .unwrap();
             let uri = format!("http://test-frontend.proxy.test{}", req.uri());
             *req.uri_mut() = uri.parse().unwrap();
             let mut settings = SigningSettings::default();
@@ -1974,9 +2147,9 @@ mod tests {
         // first,café but dropping the second field on the wire caused 403.
         for extra in [false, true] {
             if extra {
-                headers.insert("x-extra", "first".parse().unwrap());
+                headers.insert("x-amz-meta-extra", "first".parse().unwrap());
                 headers.append(
-                    "x-extra",
+                    "x-amz-meta-extra",
                     http::HeaderValue::from_bytes("café".as_bytes()).unwrap(),
                 );
             }
